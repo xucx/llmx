@@ -233,8 +233,12 @@ func toChatContents(messages []*types.Message) ([]*genai.Content, *contentsOpt, 
 					Text:             part.Reasoning.Text,
 				}
 			case part.Text != nil:
+				text := part.Text.Text
+				if msg.Role != types.MessageRoleAssistant {
+					text = part.Text.TextWithInstruction()
+				}
 				toPart = &genai.Part{
-					Text:             part.Text.Text,
+					Text:             text,
 					ThoughtSignature: thoughtSignature,
 				}
 			case part.Refusal != nil:

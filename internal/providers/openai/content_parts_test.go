@@ -21,4 +21,10 @@ func TestCompletionMessageParamMarshalsContentParts(t *testing.T) {
 	if strings.Count(string(withImage), `"content"`) != 1 {
 		t.Fatalf("content emitted twice: %s", withImage)
 	}
+	withFile, _ := json.Marshal(&CompletionMessageParam{Role: "user", ContentParts: []*CompletionContentPart{
+		{Type: "file", File: &CompletionFile{Filename: "doc.pdf", FileData: "data:application/pdf;base64,AA"}},
+	}})
+	if !strings.Contains(string(withFile), `"content":[{"type":"file","file":{"filename":"doc.pdf","file_data":"data:application/pdf;base64,AA"}}]`) {
+		t.Fatalf("file content missing: %s", withFile)
+	}
 }

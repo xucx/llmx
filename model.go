@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -259,7 +260,7 @@ func withoutImages(messages []*types.Message) []*types.Message {
 		clone := *message
 		clone.Parts = make([]*types.MessagePart, 0, len(message.Parts))
 		for _, part := range message.Parts {
-			if part != nil && part.ImageURL != nil {
+			if isImagePart(part) {
 				clone.Parts = append(clone.Parts, &types.MessagePart{Text: &types.MessageText{Text: ImageOmittedNote}})
 				continue
 			}
@@ -272,9 +273,19 @@ func withoutImages(messages []*types.Message) []*types.Message {
 
 func hasImage(message *types.Message) bool {
 	for _, part := range message.Parts {
-		if part != nil && part.ImageURL != nil {
+		if isImagePart(part) {
 			return true
 		}
 	}
 	return false
+}
+
+func isImagePart(part *types.MessagePart) bool {
+	if part == nil {
+		return false
+	}
+	if part.ImageURL != nil {
+		return true
+	}
+	return part.File != nil && strings.HasPrefix(part.File.MIMEType, "image/")
 }

@@ -53,12 +53,30 @@ const (
 )
 
 // Content is one piece of user input, independent of any provider.
+// At most one of Text, ImageURL or File is set; Instruction may accompany Text
+// or File, or stand on its own as model-only context.
 type Content struct {
 	Text     string `json:"text,omitempty"`
 	ImageURL string `json:"imageUrl,omitempty"`
+	File     *File  `json:"file,omitempty"`
 	// Instruction adds tagged instructions to the text the model sees, kept
 	// apart from what the user wrote (a reminder of the current time, say).
 	Instruction map[string]string `json:"instruction,omitempty"`
+}
+
+// File is a file attached to a user input.
+//
+// A File either carries inline base64 Data (sent to the model as a multimodal
+// file part) or references an external resource by URI without storing its
+// bytes in the Session (shown to UIs as a file attachment, and described to
+// the model as an <attached-file> tag so tools can read it on demand).
+type File struct {
+	Name     string            `json:"name,omitempty"`
+	URI      string            `json:"uri,omitempty"`
+	MIMEType string            `json:"mimeType,omitempty"`
+	Size     int64             `json:"size,omitempty"`
+	Data     string            `json:"data,omitempty"`
+	Meta     map[string]string `json:"meta,omitempty"`
 }
 
 // ToolSpec declares a tool to the model: its name, what it does and the JSON
@@ -308,6 +326,45 @@ func (i *Input) Validate() error {
 		}
 		names[tool.Name] = struct{}{}
 	}
+	for index, content := range i.Content {
+		if err := content.validate(index); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Content) validate(index int) error {
+	payloads := 0
+	for _, present := range []bool{c.Text != "", c.ImageURL != "", c.File != nil} {
+		if present {
+			payloads++
+		}
+	}
+	if payloads > 1 {
+		return fmt.Errorf("input content %d sets %d payloads, want at most 1", index, payloads)
+	}
+	for key := range c.Instruction {
+		if key == "" {
+			return fmt.Errorf("input content %d instruction key is empty", index)
+		}
+	}
+	if c.File != nil {
+		if c.File.Name == "" && c.File.URI == "" && c.File.Data == "" {
+			return fmt.Errorf("input content %d file is empty", index)
+		}
+		if c.File.Size < 0 {
+			return fmt.Errorf("input content %d file size %d is negative", index, c.File.Size)
+		}
+		if c.File.Data != "" && c.File.MIMEType == "" {
+			return fmt.Errorf("input content %d inline file mimeType is empty", index)
+		}
+		for key := range c.File.Meta {
+			if key == "" {
+				return fmt.Errorf("input content %d file meta key is empty", index)
+			}
+		}
+	}
 	return nil
 }
 
@@ -317,7 +374,7 @@ func (i *Input) HasContent() bool {
 		return false
 	}
 	for _, content := range i.Content {
-		if content.Text != "" || content.ImageURL != "" {
+		if content.Text != "" || content.ImageURL != "" || content.File != nil || len(content.Instruction) > 0 {
 			return true
 		}
 	}
@@ -367,6 +424,7 @@ func (i *Input) Clone() *Input {
 	if i.Content != nil {
 		clone.Content = make([]Content, len(i.Content))
 		for index, content := range i.Content {
+			content.File = content.File.Clone()
 			content.Instruction = maps.Clone(content.Instruction)
 			clone.Content[index] = content
 		}
@@ -377,6 +435,15 @@ func (i *Input) Clone() *Input {
 		level := *i.ReasonLevel
 		clone.ReasonLevel = &level
 	}
+	return &clone
+}
+
+func (f *File) Clone() *File {
+	if f == nil {
+		return nil
+	}
+	clone := *f
+	clone.Meta = maps.Clone(f.Meta)
 	return &clone
 }
 

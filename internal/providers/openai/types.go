@@ -50,14 +50,20 @@ func (m CompletionMessageParam) MarshalJSON() ([]byte, error) {
 
 // CompletionContentPart is one entry of a multimodal user message.
 type CompletionContentPart struct {
-	Type     string              `json:"type"` // text | image_url
+	Type     string              `json:"type"` // text | image_url | file
 	Text     string              `json:"text,omitempty"`
 	ImageURL *CompletionImageURL `json:"image_url,omitempty"`
+	File     *CompletionFile     `json:"file,omitempty"`
 }
 
 type CompletionImageURL struct {
 	URL    string `json:"url"`
 	Detail string `json:"detail,omitempty"` // auto | low | high
+}
+
+type CompletionFile struct {
+	Filename string `json:"filename,omitempty"`
+	FileData string `json:"file_data,omitempty"`
 }
 
 type CompletionToolCall struct {

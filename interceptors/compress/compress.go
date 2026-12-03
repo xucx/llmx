@@ -519,8 +519,10 @@ func compressSummary(
 			userPrompts = append(userPrompts, prompts...)
 			continue
 		}
-		if message.Role == types.MessageRoleUser && message.Text() != "" {
-			userPrompts = append(userPrompts, message.Text())
+		if message.Role == types.MessageRoleUser {
+			if prompt := userPromptText(message); prompt != "" {
+				userPrompts = append(userPrompts, prompt)
+			}
 		}
 	}
 	userPrompts = userPrompts[max(0, len(userPrompts)-summaryUserPromptsLimit):]
@@ -569,4 +571,30 @@ func splitHistoryRecent(
 		}
 	}
 	return nil, history
+}
+
+func userPromptText(message *types.Message) string {
+	if text := message.Text(); text != "" {
+		return text
+	}
+	var files []string
+	for _, part := range message.Parts {
+		if part == nil {
+			continue
+		}
+		if part.File != nil {
+			label := part.File.Name
+			if label == "" {
+				label = part.File.MIMEType
+			}
+			files = append(files, label)
+		}
+		if part.Text != nil {
+			files = append(files, part.Text.Instruction[llmx.AttachedFileTag]...)
+		}
+	}
+	if len(files) == 0 {
+		return ""
+	}
+	return "[attached: " + strings.Join(files, "; ") + "]"
 }

@@ -120,9 +120,13 @@ func toChatMessages(params *anthropic.MessageNewParams, messages []*types.Messag
 			var toPart *anthropic.ContentBlockParamUnion
 			switch {
 			case part.Text != nil:
+				text := part.Text.Text
+				if msg.Role != types.MessageRoleAssistant {
+					text = part.Text.TextWithInstruction()
+				}
 				toPart = &anthropic.ContentBlockParamUnion{
 					OfText: &anthropic.TextBlockParam{
-						Text: part.Text.Text,
+						Text: text,
 					},
 				}
 			case part.Reasoning != nil:

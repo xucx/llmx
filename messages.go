@@ -1,6 +1,10 @@
 package llmx
 
 import (
+	"sort"
+	"strconv"
+	"strings"
+
 	"github.com/xucx/llmx/types"
 )
 
@@ -27,6 +31,10 @@ func BuildMessages(s *State) []*types.Message {
 // ImagesMessageSuffix is appended to a ToolResult event's ID to name the
 // user message that carries the images it returned.
 const ImagesMessageSuffix = ":images"
+
+// AttachedFileTag names the instruction tag BuildMessages uses to describe a
+// URI-referenced File to the model.
+const AttachedFileTag = "attached-file"
 
 // toolImagesMessage shows the images a tool returned. Providers accept
 // pictures only in user messages, so they follow the tool message as one
@@ -68,6 +76,35 @@ func eventMessage(event *Event) *types.Message {
 				message.Parts = append(message.Parts, &types.MessagePart{
 					ImageURL: &types.MessageImageURL{URL: content.ImageURL},
 				})
+				if len(content.Instruction) > 0 {
+					message.Parts = append(message.Parts, &types.MessagePart{
+						Text: &types.MessageText{Instruction: instructionMap(content.Instruction)},
+					})
+				}
+			case content.File != nil:
+				if content.File.Data != "" {
+					message.Parts = append(message.Parts, &types.MessagePart{
+						File: &types.MessageFile{
+							Name:     content.File.Name,
+							MIMEType: content.File.MIMEType,
+							Data:     content.File.Data,
+						},
+					})
+					if len(content.Instruction) > 0 {
+						message.Parts = append(message.Parts, &types.MessagePart{
+							Text: &types.MessageText{Instruction: instructionMap(content.Instruction)},
+						})
+					}
+				} else {
+					ins := instructionMap(content.Instruction)
+					if ins == nil {
+						ins = make(map[string][]string, 1)
+					}
+					ins[AttachedFileTag] = append(ins[AttachedFileTag], formatAttachedFile(content.File))
+					message.Parts = append(message.Parts, &types.MessagePart{
+						Text: &types.MessageText{Instruction: ins},
+					})
+				}
 			case len(content.Instruction) > 0:
 				// Instruction-only content: shown to the model as tagged
 				// text, invisible to Input.Text() (a UI keeps it out of the
@@ -135,6 +172,33 @@ func instructionMap(source map[string]string) map[string][]string {
 		instruction[key] = []string{value}
 	}
 	return instruction
+}
+
+func formatAttachedFile(file *File) string {
+	var attrs []string
+	if file.Name != "" {
+		attrs = append(attrs, "name="+strconv.Quote(file.Name))
+	}
+	if file.URI != "" {
+		attrs = append(attrs, "uri="+strconv.Quote(file.URI))
+	}
+	if file.MIMEType != "" {
+		attrs = append(attrs, "mime_type="+strconv.Quote(file.MIMEType))
+	}
+	if file.Size > 0 {
+		attrs = append(attrs, "size="+strconv.FormatInt(file.Size, 10))
+	}
+	if len(file.Meta) > 0 {
+		keys := make([]string, 0, len(file.Meta))
+		for key := range file.Meta {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			attrs = append(attrs, key+"="+strconv.Quote(file.Meta[key]))
+		}
+	}
+	return strings.Join(attrs, " ")
 }
 
 // ToolSpecsToTypes converts tool declarations to the provider tool type.

@@ -290,6 +290,8 @@ func (m *Message) EstimateTokens() (int64, int64) {
 			total += utils.EstimateTokens(part.ToolCall.Name) + utils.EstimateTokens(part.ToolCall.Arguments)
 		case part.ToolResult != nil:
 			total += utils.EstimateTokens(part.ToolResult.ContentWithInstruction())
+		case part.File != nil:
+			total += utils.EstimateTokens(part.File.Name) + int64(len(part.File.Data))/16
 		}
 	}
 	return total, reason

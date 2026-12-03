@@ -264,13 +264,26 @@ func (p *OpenaiProvider) toCompletion(model string, messages []*types.Message, o
 						Type:     "image_url",
 						ImageURL: &CompletionImageURL{URL: part.ImageURL.URL, Detail: part.ImageURL.Detail},
 					})
+				case part.File != nil:
+					dataURL := "data:" + part.File.MIMEType + ";base64," + part.File.Data
+					if strings.HasPrefix(part.File.MIMEType, "image/") {
+						parts = append(parts, &CompletionContentPart{
+							Type:     "image_url",
+							ImageURL: &CompletionImageURL{URL: dataURL},
+						})
+					} else {
+						parts = append(parts, &CompletionContentPart{
+							Type: "file",
+							File: &CompletionFile{Filename: part.File.Name, FileData: dataURL},
+						})
+					}
 				default:
 					return nil, fmt.Errorf("%w: openai user message part", types.ErrUnsupported)
 				}
 			}
 			message := &CompletionMessageParam{Role: string(RoleUser), Content: content.String()}
-			// Images need the array form of content; text-only stays a plain string.
-			if hasImagePart(parts) {
+			// Multimodal parts need the array form of content; text-only stays a plain string.
+			if hasMultimodalPart(parts) {
 				message.Content = ""
 				message.ContentParts = parts
 			}
@@ -485,9 +498,9 @@ func mergeDeltaCompletion(to *CompletionRsp, from *CompletionRsp) {
 
 }
 
-func hasImagePart(parts []*CompletionContentPart) bool {
+func hasMultimodalPart(parts []*CompletionContentPart) bool {
 	for _, part := range parts {
-		if part.Type == "image_url" {
+		if part.Type != "text" {
 			return true
 		}
 	}
