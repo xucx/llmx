@@ -288,9 +288,15 @@ func FromMessage(from *types.Message) (*apiv1.ChatMessage, error) {
 	for _, part := range from.Parts {
 		switch {
 		case part.Text != nil:
+			// The wire has no instruction field: the tags travel inside the
+			// text, the way providers render them for the model.
+			text := part.Text.Text
+			if from.Role != types.MessageRoleAssistant {
+				text = part.Text.TextWithInstruction()
+			}
 			to.Contents = append(to.Contents, &apiv1.ChatContent{Content: &apiv1.ChatContent_Text{
 				Text: &apiv1.ChatContentText{
-					Text: part.Text.Text,
+					Text: text,
 				},
 			}})
 		case part.Reasoning != nil:
