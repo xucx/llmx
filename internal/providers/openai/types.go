@@ -1,6 +1,9 @@
 package openai
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 type Role string
 
@@ -46,6 +49,30 @@ func (m CompletionMessageParam) MarshalJSON() ([]byte, error) {
 		plain
 		Content []*CompletionContentPart `json:"content"`
 	}{plain: plain(m), Content: m.ContentParts})
+}
+
+// UnmarshalJSON accepts content in either form: the plain string goes to
+// Content, the array to ContentParts.
+func (m *CompletionMessageParam) UnmarshalJSON(data []byte) error {
+	type plain CompletionMessageParam
+	// The outer Content shadows the embedded string field.
+	aux := struct {
+		*plain
+		Content json.RawMessage `json:"content"`
+	}{plain: (*plain)(m)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	m.Content, m.ContentParts = "", nil
+	content := bytes.TrimSpace(aux.Content)
+	switch {
+	case len(content) == 0 || string(content) == "null":
+		return nil
+	case content[0] == '[':
+		return json.Unmarshal(content, &m.ContentParts)
+	default:
+		return json.Unmarshal(content, &m.Content)
+	}
 }
 
 // CompletionContentPart is one entry of a multimodal user message.

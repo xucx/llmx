@@ -10,6 +10,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/xucx/gox/logx"
 	"github.com/xucx/llmx/internal/providers/openai"
+	"github.com/xucx/llmx/internal/utils"
 	"github.com/xucx/llmx/types"
 )
 
@@ -142,8 +143,26 @@ func fromOpenaiMessage(m *openai.CompletionMessageParam) (*types.Message, error)
 
 	msg := types.NewMessage(role)
 
-	if role != types.MessageRoleTool && m.Content != "" {
-		msg.Parts = append(msg.Parts, &types.MessagePart{Text: &types.MessageText{Text: m.Content}})
+	// Content arrives as a string or as an array of parts. Only a user
+	// message takes pictures and files; elsewhere the array is text in pieces.
+	content := m.Content
+	if role == types.MessageRoleUser {
+		parts, err := fromOpenaiContentParts(m.ContentParts)
+		if err != nil {
+			return nil, err
+		}
+		msg.Parts = append(msg.Parts, parts...)
+	} else {
+		for i, part := range m.ContentParts {
+			if part == nil || part.Type != "text" {
+				return nil, fmt.Errorf("%w: openai %s message content %d", types.ErrUnsupported, role, i)
+			}
+			content += part.Text
+		}
+	}
+
+	if role != types.MessageRoleTool && content != "" {
+		msg.Parts = append(msg.Parts, &types.MessagePart{Text: &types.MessageText{Text: content}})
 	}
 	if m.ReasoningContent != "" {
 		msg.Parts = append(msg.Parts, &types.MessagePart{Reasoning: &types.MessageReasoning{Text: m.ReasoningContent}})
@@ -171,7 +190,7 @@ func fromOpenaiMessage(m *openai.CompletionMessageParam) (*types.Message, error)
 	if role == types.MessageRoleTool {
 		msg.Parts = append(msg.Parts, &types.MessagePart{ToolResult: &types.MessageToolResult{
 			ID:     m.ToolCallID,
-			Result: m.Content,
+			Result: content,
 		}})
 	}
 
@@ -179,6 +198,38 @@ func fromOpenaiMessage(m *openai.CompletionMessageParam) (*types.Message, error)
 		return nil, err
 	}
 	return msg, nil
+}
+
+// fromOpenaiContentParts converts the array form of a user message's content.
+func fromOpenaiContentParts(parts []*openai.CompletionContentPart) ([]*types.MessagePart, error) {
+	out := make([]*types.MessagePart, 0, len(parts))
+	for i, part := range parts {
+		switch {
+		case part == nil:
+			return nil, fmt.Errorf("%w: openai content %d is nil", types.ErrInvalidMessage, i)
+		case part.Type == "text":
+			out = append(out, &types.MessagePart{Text: &types.MessageText{Text: part.Text}})
+		case part.Type == "image_url" && part.ImageURL != nil:
+			out = append(out, &types.MessagePart{ImageURL: &types.MessageImageURL{
+				URL:    part.ImageURL.URL,
+				Detail: part.ImageURL.Detail,
+			}})
+		case part.Type == "file" && part.File != nil:
+			// Only inline files can be passed on; an uploaded file's ID means nothing upstream.
+			mimeType, data, ok := utils.SplitDataURL(part.File.FileData)
+			if !ok {
+				return nil, fmt.Errorf("%w: openai file content %d must carry base64 file_data", types.ErrUnsupported, i)
+			}
+			out = append(out, &types.MessagePart{File: &types.MessageFile{
+				MIMEType: mimeType,
+				Name:     part.File.Filename,
+				Data:     data,
+			}})
+		default:
+			return nil, fmt.Errorf("%w: openai content %d type %q", types.ErrUnsupported, i, part.Type)
+		}
+	}
+	return out, nil
 }
 
 func fromOpenaiTools(tools []*openai.Tool) ([]*types.Tool, error) {
