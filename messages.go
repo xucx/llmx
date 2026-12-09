@@ -17,15 +17,23 @@ func BuildMessages(s *State) []*types.Message {
 		return nil
 	}
 	messages := make([]*types.Message, 0, len(s.Admitted))
+	// Images returned by the tool results of the run being rendered. They
+	// wait for the run to end: providers require the results of parallel
+	// tool calls to follow one another, with nothing in between.
+	var images []*types.Message
 	for _, event := range s.Admitted {
 		if message := eventMessage(event); message != nil {
+			if message.Role != types.MessageRoleTool {
+				messages = append(messages, images...)
+				images = nil
+			}
 			messages = append(messages, message)
 		}
-		if images := toolImagesMessage(event); images != nil {
-			messages = append(messages, images)
+		if message := toolImagesMessage(event); message != nil {
+			images = append(images, message)
 		}
 	}
-	return messages
+	return append(messages, images...)
 }
 
 // ImagesMessageSuffix is appended to a ToolResult event's ID to name the
@@ -37,8 +45,9 @@ const ImagesMessageSuffix = ":images"
 const AttachedFileTag = "attached-file"
 
 // toolImagesMessage shows the images a tool returned. Providers accept
-// pictures only in user messages, so they follow the tool message as one
-// with the event's ID plus ImagesMessageSuffix.
+// pictures only in user messages, so they go in one with the event's ID plus
+// ImagesMessageSuffix, which BuildMessages places after the run of tool
+// results the event belongs to.
 func toolImagesMessage(event *Event) *types.Message {
 	if event.ToolResult == nil || len(event.ToolResult.Images) == 0 || event.ToolResult.Error != "" {
 		return nil

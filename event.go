@@ -144,7 +144,7 @@ type ToolResult struct {
 	Final bool `json:"final,omitempty"`
 	// Images are pictures the tool returned alongside Value (data URLs or
 	// https URLs). BuildMessages shows them to the model in a user message
-	// right after the result, since tool messages carry only text.
+	// after the results of the same turn, since tool messages carry only text.
 	Images []string `json:"images,omitempty"`
 }
 

@@ -59,7 +59,7 @@ type Output struct {
 	// Patch records a key-value state change alongside the result.
 	Patch map[string]string
 	// Images are pictures returned alongside Value (data URLs or https URLs),
-	// shown to the model right after the result.
+	// shown to the model after the results of the same turn.
 	Images []string
 }
 
