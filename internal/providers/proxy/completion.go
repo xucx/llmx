@@ -253,6 +253,18 @@ func ToMessage(from *apiv1.ChatMessage) (*types.Message, error) {
 				Format:     audio.Format,
 				Transcript: audio.Transcript,
 			}})
+		} else if imageURL := p.GetImageUrl(); imageURL != nil {
+			to.Parts = append(to.Parts, &types.MessagePart{ImageURL: &types.MessageImageURL{
+				URL:    imageURL.Url,
+				Detail: imageURL.Detail,
+				Format: imageURL.Format,
+			}})
+		} else if file := p.GetFile(); file != nil {
+			to.Parts = append(to.Parts, &types.MessagePart{File: &types.MessageFile{
+				MIMEType: file.MimeType,
+				Name:     file.Name,
+				Data:     file.Data,
+			}})
 		} else {
 			return nil, fmt.Errorf("%w: proxy message content %d", types.ErrUnsupported, i)
 		}
@@ -318,6 +330,22 @@ func FromMessage(from *types.Message) (*apiv1.ChatMessage, error) {
 					Data:       part.Audio.Data,
 					Format:     part.Audio.Format,
 					Transcript: part.Audio.Transcript,
+				},
+			}})
+		case part.ImageURL != nil:
+			to.Contents = append(to.Contents, &apiv1.ChatContent{Content: &apiv1.ChatContent_ImageUrl{
+				ImageUrl: &apiv1.ChatContentImageUrl{
+					Url:    part.ImageURL.URL,
+					Detail: part.ImageURL.Detail,
+					Format: part.ImageURL.Format,
+				},
+			}})
+		case part.File != nil:
+			to.Contents = append(to.Contents, &apiv1.ChatContent{Content: &apiv1.ChatContent_File{
+				File: &apiv1.ChatContentFile{
+					MimeType: part.File.MIMEType,
+					Name:     part.File.Name,
+					Data:     part.File.Data,
 				},
 			}})
 		default:

@@ -549,6 +549,8 @@ type ChatContent struct {
 	//	*ChatContent_ToolCall
 	//	*ChatContent_ToolResult
 	//	*ChatContent_Audio
+	//	*ChatContent_ImageUrl
+	//	*ChatContent_File
 	Content       isChatContent_Content `protobuf_oneof:"content"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -645,6 +647,24 @@ func (x *ChatContent) GetAudio() *ChatContentAudio {
 	return nil
 }
 
+func (x *ChatContent) GetImageUrl() *ChatContentImageUrl {
+	if x != nil {
+		if x, ok := x.Content.(*ChatContent_ImageUrl); ok {
+			return x.ImageUrl
+		}
+	}
+	return nil
+}
+
+func (x *ChatContent) GetFile() *ChatContentFile {
+	if x != nil {
+		if x, ok := x.Content.(*ChatContent_File); ok {
+			return x.File
+		}
+	}
+	return nil
+}
+
 type isChatContent_Content interface {
 	isChatContent_Content()
 }
@@ -673,6 +693,14 @@ type ChatContent_Audio struct {
 	Audio *ChatContentAudio `protobuf:"bytes,25,opt,name=audio,proto3,oneof"`
 }
 
+type ChatContent_ImageUrl struct {
+	ImageUrl *ChatContentImageUrl `protobuf:"bytes,26,opt,name=image_url,json=imageUrl,proto3,oneof"`
+}
+
+type ChatContent_File struct {
+	File *ChatContentFile `protobuf:"bytes,27,opt,name=file,proto3,oneof"`
+}
+
 func (*ChatContent_Text) isChatContent_Content() {}
 
 func (*ChatContent_Reasoning) isChatContent_Content() {}
@@ -684,6 +712,10 @@ func (*ChatContent_ToolCall) isChatContent_Content() {}
 func (*ChatContent_ToolResult) isChatContent_Content() {}
 
 func (*ChatContent_Audio) isChatContent_Content() {}
+
+func (*ChatContent_ImageUrl) isChatContent_Content() {}
+
+func (*ChatContent_File) isChatContent_Content() {}
 
 type ChatContentText struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1029,6 +1061,126 @@ func (x *ChatContentAudio) GetTranscript() string {
 	return ""
 }
 
+type ChatContentImageUrl struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Url           string                 `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
+	Detail        string                 `protobuf:"bytes,2,opt,name=detail,proto3" json:"detail,omitempty"`
+	Format        string                 `protobuf:"bytes,3,opt,name=format,proto3" json:"format,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChatContentImageUrl) Reset() {
+	*x = ChatContentImageUrl{}
+	mi := &file_api_v1_api_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChatContentImageUrl) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChatContentImageUrl) ProtoMessage() {}
+
+func (x *ChatContentImageUrl) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v1_api_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChatContentImageUrl.ProtoReflect.Descriptor instead.
+func (*ChatContentImageUrl) Descriptor() ([]byte, []int) {
+	return file_api_v1_api_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *ChatContentImageUrl) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+func (x *ChatContentImageUrl) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+func (x *ChatContentImageUrl) GetFormat() string {
+	if x != nil {
+		return x.Format
+	}
+	return ""
+}
+
+type ChatContentFile struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MimeType      string                 `protobuf:"bytes,1,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Data          string                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"` // base64
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChatContentFile) Reset() {
+	*x = ChatContentFile{}
+	mi := &file_api_v1_api_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChatContentFile) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChatContentFile) ProtoMessage() {}
+
+func (x *ChatContentFile) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v1_api_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChatContentFile.ProtoReflect.Descriptor instead.
+func (*ChatContentFile) Descriptor() ([]byte, []int) {
+	return file_api_v1_api_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ChatContentFile) GetMimeType() string {
+	if x != nil {
+		return x.MimeType
+	}
+	return ""
+}
+
+func (x *ChatContentFile) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ChatContentFile) GetData() string {
+	if x != nil {
+		return x.Data
+	}
+	return ""
+}
+
 type ChatUsage struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	PromptTokens     int64                  `protobuf:"varint,1,opt,name=prompt_tokens,json=promptTokens,proto3" json:"prompt_tokens,omitempty"`
@@ -1041,7 +1193,7 @@ type ChatUsage struct {
 
 func (x *ChatUsage) Reset() {
 	*x = ChatUsage{}
-	mi := &file_api_v1_api_proto_msgTypes[16]
+	mi := &file_api_v1_api_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1053,7 +1205,7 @@ func (x *ChatUsage) String() string {
 func (*ChatUsage) ProtoMessage() {}
 
 func (x *ChatUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v1_api_proto_msgTypes[16]
+	mi := &file_api_v1_api_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1066,7 +1218,7 @@ func (x *ChatUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChatUsage.ProtoReflect.Descriptor instead.
 func (*ChatUsage) Descriptor() ([]byte, []int) {
-	return file_api_v1_api_proto_rawDescGZIP(), []int{16}
+	return file_api_v1_api_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ChatUsage) GetPromptTokens() int64 {
@@ -1110,7 +1262,7 @@ type ChatCompletion struct {
 
 func (x *ChatCompletion) Reset() {
 	*x = ChatCompletion{}
-	mi := &file_api_v1_api_proto_msgTypes[17]
+	mi := &file_api_v1_api_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1122,7 +1274,7 @@ func (x *ChatCompletion) String() string {
 func (*ChatCompletion) ProtoMessage() {}
 
 func (x *ChatCompletion) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v1_api_proto_msgTypes[17]
+	mi := &file_api_v1_api_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1135,7 +1287,7 @@ func (x *ChatCompletion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChatCompletion.ProtoReflect.Descriptor instead.
 func (*ChatCompletion) Descriptor() ([]byte, []int) {
-	return file_api_v1_api_proto_rawDescGZIP(), []int{17}
+	return file_api_v1_api_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ChatCompletion) GetDelta() bool {
@@ -1182,7 +1334,7 @@ type ChatRealtimeRequest_Init struct {
 
 func (x *ChatRealtimeRequest_Init) Reset() {
 	*x = ChatRealtimeRequest_Init{}
-	mi := &file_api_v1_api_proto_msgTypes[18]
+	mi := &file_api_v1_api_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1194,7 +1346,7 @@ func (x *ChatRealtimeRequest_Init) String() string {
 func (*ChatRealtimeRequest_Init) ProtoMessage() {}
 
 func (x *ChatRealtimeRequest_Init) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v1_api_proto_msgTypes[18]
+	mi := &file_api_v1_api_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1267,7 +1419,7 @@ const file_api_v1_api_proto_rawDesc = "" +
 	"\bChatTool\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04desc\x18\x02 \x01(\tR\x04desc\x12\x16\n" +
-	"\x06params\x18\x03 \x01(\tR\x06params\"\x8b\x03\n" +
+	"\x06params\x18\x03 \x01(\tR\x06params\"\x80\x04\n" +
 	"\vChatContent\x122\n" +
 	"\x04text\x18\x14 \x01(\v2\x1c.llmx.api.v1.ChatContentTextH\x00R\x04text\x12A\n" +
 	"\treasoning\x18\x15 \x01(\v2!.llmx.api.v1.ChatContentReasoningH\x00R\treasoning\x12;\n" +
@@ -1275,7 +1427,9 @@ const file_api_v1_api_proto_rawDesc = "" +
 	"\ttool_call\x18\x17 \x01(\v2 .llmx.api.v1.ChatContentToolCallH\x00R\btoolCall\x12E\n" +
 	"\vtool_result\x18\x18 \x01(\v2\".llmx.api.v1.ChatContentToolResultH\x00R\n" +
 	"toolResult\x125\n" +
-	"\x05audio\x18\x19 \x01(\v2\x1d.llmx.api.v1.ChatContentAudioH\x00R\x05audioB\t\n" +
+	"\x05audio\x18\x19 \x01(\v2\x1d.llmx.api.v1.ChatContentAudioH\x00R\x05audio\x12?\n" +
+	"\timage_url\x18\x1a \x01(\v2 .llmx.api.v1.ChatContentImageUrlH\x00R\bimageUrl\x122\n" +
+	"\x04file\x18\x1b \x01(\v2\x1c.llmx.api.v1.ChatContentFileH\x00R\x04fileB\t\n" +
 	"\acontent\";\n" +
 	"\x0fChatContentText\x12\x14\n" +
 	"\x05delta\x18\x01 \x01(\bR\x05delta\x12\x12\n" +
@@ -1300,7 +1454,15 @@ const file_api_v1_api_proto_rawDesc = "" +
 	"\x06format\x18\x03 \x01(\tR\x06format\x12\x1e\n" +
 	"\n" +
 	"transcript\x18\x04 \x01(\tR\n" +
-	"transcript\"\xab\x01\n" +
+	"transcript\"W\n" +
+	"\x13ChatContentImageUrl\x12\x10\n" +
+	"\x03url\x18\x01 \x01(\tR\x03url\x12\x16\n" +
+	"\x06detail\x18\x02 \x01(\tR\x06detail\x12\x16\n" +
+	"\x06format\x18\x03 \x01(\tR\x06format\"V\n" +
+	"\x0fChatContentFile\x12\x1b\n" +
+	"\tmime_type\x18\x01 \x01(\tR\bmimeType\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\tR\x04data\"\xab\x01\n" +
 	"\tChatUsage\x12#\n" +
 	"\rprompt_tokens\x18\x01 \x01(\x03R\fpromptTokens\x12+\n" +
 	"\x11completion_tokens\x18\x02 \x01(\x03R\x10completionTokens\x12!\n" +
@@ -1331,7 +1493,7 @@ func file_api_v1_api_proto_rawDescGZIP() []byte {
 	return file_api_v1_api_proto_rawDescData
 }
 
-var file_api_v1_api_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_api_v1_api_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_api_v1_api_proto_goTypes = []any{
 	(*ChatRequest)(nil),              // 0: llmx.api.v1.ChatRequest
 	(*ChatResponse)(nil),             // 1: llmx.api.v1.ChatResponse
@@ -1349,18 +1511,20 @@ var file_api_v1_api_proto_goTypes = []any{
 	(*ChatContentToolCall)(nil),      // 13: llmx.api.v1.ChatContentToolCall
 	(*ChatContentToolResult)(nil),    // 14: llmx.api.v1.ChatContentToolResult
 	(*ChatContentAudio)(nil),         // 15: llmx.api.v1.ChatContentAudio
-	(*ChatUsage)(nil),                // 16: llmx.api.v1.ChatUsage
-	(*ChatCompletion)(nil),           // 17: llmx.api.v1.ChatCompletion
-	(*ChatRealtimeRequest_Init)(nil), // 18: llmx.api.v1.ChatRealtimeRequest.Init
+	(*ChatContentImageUrl)(nil),      // 16: llmx.api.v1.ChatContentImageUrl
+	(*ChatContentFile)(nil),          // 17: llmx.api.v1.ChatContentFile
+	(*ChatUsage)(nil),                // 18: llmx.api.v1.ChatUsage
+	(*ChatCompletion)(nil),           // 19: llmx.api.v1.ChatCompletion
+	(*ChatRealtimeRequest_Init)(nil), // 20: llmx.api.v1.ChatRealtimeRequest.Init
 }
 var file_api_v1_api_proto_depIdxs = []int32{
 	6,  // 0: llmx.api.v1.ChatRequest.chat_params:type_name -> llmx.api.v1.ChatParams
-	17, // 1: llmx.api.v1.ChatResponse.chat_completion:type_name -> llmx.api.v1.ChatCompletion
+	19, // 1: llmx.api.v1.ChatResponse.chat_completion:type_name -> llmx.api.v1.ChatCompletion
 	6,  // 2: llmx.api.v1.ChatStreamRequest.chat_params:type_name -> llmx.api.v1.ChatParams
-	17, // 3: llmx.api.v1.ChatStreamResponse.chat_completion:type_name -> llmx.api.v1.ChatCompletion
-	18, // 4: llmx.api.v1.ChatRealtimeRequest.init:type_name -> llmx.api.v1.ChatRealtimeRequest.Init
+	19, // 3: llmx.api.v1.ChatStreamResponse.chat_completion:type_name -> llmx.api.v1.ChatCompletion
+	20, // 4: llmx.api.v1.ChatRealtimeRequest.init:type_name -> llmx.api.v1.ChatRealtimeRequest.Init
 	7,  // 5: llmx.api.v1.ChatRealtimeRequest.message:type_name -> llmx.api.v1.ChatMessage
-	17, // 6: llmx.api.v1.ChatRealtimeResponse.chat_completion:type_name -> llmx.api.v1.ChatCompletion
+	19, // 6: llmx.api.v1.ChatRealtimeResponse.chat_completion:type_name -> llmx.api.v1.ChatCompletion
 	8,  // 7: llmx.api.v1.ChatParams.tools:type_name -> llmx.api.v1.ChatTool
 	7,  // 8: llmx.api.v1.ChatParams.messages:type_name -> llmx.api.v1.ChatMessage
 	9,  // 9: llmx.api.v1.ChatMessage.contents:type_name -> llmx.api.v1.ChatContent
@@ -1370,20 +1534,22 @@ var file_api_v1_api_proto_depIdxs = []int32{
 	13, // 13: llmx.api.v1.ChatContent.tool_call:type_name -> llmx.api.v1.ChatContentToolCall
 	14, // 14: llmx.api.v1.ChatContent.tool_result:type_name -> llmx.api.v1.ChatContentToolResult
 	15, // 15: llmx.api.v1.ChatContent.audio:type_name -> llmx.api.v1.ChatContentAudio
-	7,  // 16: llmx.api.v1.ChatCompletion.message:type_name -> llmx.api.v1.ChatMessage
-	16, // 17: llmx.api.v1.ChatCompletion.usage:type_name -> llmx.api.v1.ChatUsage
-	6,  // 18: llmx.api.v1.ChatRealtimeRequest.Init.chat_params:type_name -> llmx.api.v1.ChatParams
-	0,  // 19: llmx.api.v1.ApiService.Chat:input_type -> llmx.api.v1.ChatRequest
-	2,  // 20: llmx.api.v1.ApiService.ChatStream:input_type -> llmx.api.v1.ChatStreamRequest
-	4,  // 21: llmx.api.v1.ApiService.ChatRealtime:input_type -> llmx.api.v1.ChatRealtimeRequest
-	1,  // 22: llmx.api.v1.ApiService.Chat:output_type -> llmx.api.v1.ChatResponse
-	3,  // 23: llmx.api.v1.ApiService.ChatStream:output_type -> llmx.api.v1.ChatStreamResponse
-	5,  // 24: llmx.api.v1.ApiService.ChatRealtime:output_type -> llmx.api.v1.ChatRealtimeResponse
-	22, // [22:25] is the sub-list for method output_type
-	19, // [19:22] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	16, // 16: llmx.api.v1.ChatContent.image_url:type_name -> llmx.api.v1.ChatContentImageUrl
+	17, // 17: llmx.api.v1.ChatContent.file:type_name -> llmx.api.v1.ChatContentFile
+	7,  // 18: llmx.api.v1.ChatCompletion.message:type_name -> llmx.api.v1.ChatMessage
+	18, // 19: llmx.api.v1.ChatCompletion.usage:type_name -> llmx.api.v1.ChatUsage
+	6,  // 20: llmx.api.v1.ChatRealtimeRequest.Init.chat_params:type_name -> llmx.api.v1.ChatParams
+	0,  // 21: llmx.api.v1.ApiService.Chat:input_type -> llmx.api.v1.ChatRequest
+	2,  // 22: llmx.api.v1.ApiService.ChatStream:input_type -> llmx.api.v1.ChatStreamRequest
+	4,  // 23: llmx.api.v1.ApiService.ChatRealtime:input_type -> llmx.api.v1.ChatRealtimeRequest
+	1,  // 24: llmx.api.v1.ApiService.Chat:output_type -> llmx.api.v1.ChatResponse
+	3,  // 25: llmx.api.v1.ApiService.ChatStream:output_type -> llmx.api.v1.ChatStreamResponse
+	5,  // 26: llmx.api.v1.ApiService.ChatRealtime:output_type -> llmx.api.v1.ChatRealtimeResponse
+	24, // [24:27] is the sub-list for method output_type
+	21, // [21:24] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_api_v1_api_proto_init() }
@@ -1399,6 +1565,8 @@ func file_api_v1_api_proto_init() {
 		(*ChatContent_ToolCall)(nil),
 		(*ChatContent_ToolResult)(nil),
 		(*ChatContent_Audio)(nil),
+		(*ChatContent_ImageUrl)(nil),
+		(*ChatContent_File)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1406,7 +1574,7 @@ func file_api_v1_api_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_v1_api_proto_rawDesc), len(file_api_v1_api_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   19,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

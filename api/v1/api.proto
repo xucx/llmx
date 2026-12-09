@@ -74,6 +74,8 @@ message ChatContent {
     ChatContentToolCall tool_call = 23;
     ChatContentToolResult tool_result = 24;
     ChatContentAudio audio = 25;
+    ChatContentImageUrl image_url = 26;
+    ChatContentFile file = 27;
   }
 }
 
@@ -109,6 +111,18 @@ message ChatContentAudio {
   string data = 2;
   string format = 3;
   string transcript = 4;
+}
+
+message ChatContentImageUrl {
+  string url = 1;
+  string detail = 2;
+  string format = 3;
+}
+
+message ChatContentFile {
+  string mime_type = 1;
+  string name = 2;
+  string data = 3; // base64
 }
 
 message ChatUsage {

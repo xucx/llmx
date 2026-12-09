@@ -20,6 +20,10 @@ import (
 	"google.golang.org/grpc"
 )
 
+// maxGrpcRequestBytes bounds one chat request. Requests carry images inline
+// as base64, which the 4MB gRPC default is too small for.
+const maxGrpcRequestBytes = 64 << 20
+
 func Run(ctx context.Context) error {
 	models, err := llmx.NewModelsWithConfig(C.LLM)
 	if err != nil {
@@ -49,7 +53,7 @@ func Run(ctx context.Context) error {
 		),
 	}
 
-	grpcOpts := []grpc.ServerOption{}
+	grpcOpts := []grpc.ServerOption{grpc.MaxRecvMsgSize(maxGrpcRequestBytes)}
 	for _, m := range midds {
 		grpcOpts = append(grpcOpts, grpc.ChainUnaryInterceptor(m.Unary()))
 		grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(m.Stream()))
