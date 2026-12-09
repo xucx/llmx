@@ -236,24 +236,40 @@ func toChatContents(messages []*types.Message) ([]*genai.Content, *contentsOpt, 
 			case part.Refusal != nil:
 				toPart = &genai.Part{Text: part.Refusal.Text}
 			case part.ImageURL != nil:
+				// data: URLs are inlined; a file URI must be one the API can fetch.
+				if strings.HasPrefix(part.ImageURL.URL, "data:") {
+					mediaType, encoded, ok := utils.SplitDataURL(part.ImageURL.URL)
+					if !ok {
+						return nil, nil, fmt.Errorf("%w: google image data URL must be base64", types.ErrUnsupported)
+					}
+					data, err := decodeBase64(encoded)
+					if err != nil {
+						return nil, nil, fmt.Errorf("decode google image data: %w", err)
+					}
+					toPart = &genai.Part{
+						InlineData: &genai.Blob{
+							MIMEType: mediaType,
+							Data:     data,
+						},
+					}
+					break
+				}
 				toPart = &genai.Part{
 					FileData: &genai.FileData{
 						FileURI: part.ImageURL.URL,
 					},
 				}
 			case part.File != nil:
-				data, err := base64.StdEncoding.DecodeString(part.File.Data)
+				data, err := decodeBase64(part.File.Data)
 				if err != nil {
-					data, err = base64.RawStdEncoding.DecodeString(part.File.Data)
-					if err != nil {
-						return nil, nil, fmt.Errorf("decode google file data: %w", err)
-					}
+					return nil, nil, fmt.Errorf("decode google file data: %w", err)
 				}
+				// The file name is left out: the Gemini API rejects a display
+				// name on inline data.
 				toPart = &genai.Part{
 					InlineData: &genai.Blob{
-						MIMEType:    part.File.MIMEType,
-						Data:        data,
-						DisplayName: part.File.Name,
+						MIMEType: part.File.MIMEType,
+						Data:     data,
 					},
 				}
 			case part.Audio != nil:
@@ -486,6 +502,15 @@ func fromChatCompletion(rsp *genai.GenerateContentResponse, delta bool) (*types.
 	}
 
 	return completion, nil
+}
+
+// decodeBase64 accepts standard base64 with or without padding.
+func decodeBase64(data string) ([]byte, error) {
+	decoded, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return base64.RawStdEncoding.DecodeString(data)
+	}
+	return decoded, nil
 }
 
 func ToVoice(in types.AudioVoiceType) (string, error) {
