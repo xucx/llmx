@@ -110,9 +110,10 @@ type Input struct {
 
 // ToolCall is one call the model made.
 type ToolCall struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Arguments        string `json:"arguments,omitempty"`
+	ThoughtSignature string `json:"thoughtSignature,omitempty"`
 }
 
 // Reply is everything one model call produced.

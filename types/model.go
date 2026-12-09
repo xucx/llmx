@@ -518,10 +518,11 @@ type MessageFile struct {
 }
 
 type MessageToolCall struct {
-	ID        string   `json:"id,omitempty" yaml:"id,omitempty"`
-	Type      ToolType `json:"type,omitempty" yaml:"type,omitempty"`
-	Name      string   `json:"name,omitempty" yaml:"name,omitempty"`
-	Arguments string   `json:"arguments,omitempty" yaml:"arguments,omitempty"`
+	ID               string   `json:"id,omitempty" yaml:"id,omitempty"`
+	Type             ToolType `json:"type,omitempty" yaml:"type,omitempty"`
+	Name             string   `json:"name,omitempty" yaml:"name,omitempty"`
+	Arguments        string   `json:"arguments,omitempty" yaml:"arguments,omitempty"`
+	ThoughtSignature string   `json:"thoughtSignature,omitempty" yaml:"thoughtSignature,omitempty"` // Base64 signature attached to this Gemini function call.
 }
 
 type MessageToolResult struct {

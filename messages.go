@@ -134,10 +134,11 @@ func eventMessage(event *Event) *types.Message {
 		for _, call := range reply.ToolCalls {
 			message.Parts = append(message.Parts, &types.MessagePart{
 				ToolCall: &types.MessageToolCall{
-					ID:        call.ID,
-					Type:      types.ToolTypeFunction,
-					Name:      call.Name,
-					Arguments: call.Arguments,
+					ID:               call.ID,
+					Type:             types.ToolTypeFunction,
+					Name:             call.Name,
+					Arguments:        call.Arguments,
+					ThoughtSignature: call.ThoughtSignature,
 				},
 			})
 		}

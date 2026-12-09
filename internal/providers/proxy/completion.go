@@ -234,10 +234,11 @@ func ToMessage(from *apiv1.ChatMessage) (*types.Message, error) {
 			}})
 		} else if toolCall := p.GetToolCall(); toolCall != nil {
 			to.Parts = append(to.Parts, &types.MessagePart{ToolCall: &types.MessageToolCall{
-				ID:        toolCall.Id,
-				Type:      types.ToolTypeFunction,
-				Name:      toolCall.Name,
-				Arguments: toolCall.Arguments,
+				ID:               toolCall.Id,
+				Type:             types.ToolTypeFunction,
+				Name:             toolCall.Name,
+				Arguments:        toolCall.Arguments,
+				ThoughtSignature: toolCall.ThoughtSignature,
 			}})
 		} else if toolResult := p.GetToolResult(); toolResult != nil {
 			to.Parts = append(to.Parts, &types.MessagePart{ToolResult: &types.MessageToolResult{
@@ -296,9 +297,10 @@ func FromMessage(from *types.Message) (*apiv1.ChatMessage, error) {
 		case part.ToolCall != nil:
 			to.Contents = append(to.Contents, &apiv1.ChatContent{Content: &apiv1.ChatContent_ToolCall{
 				ToolCall: &apiv1.ChatContentToolCall{
-					Id:        part.ToolCall.ID,
-					Name:      part.ToolCall.Name,
-					Arguments: part.ToolCall.Arguments,
+					Id:               part.ToolCall.ID,
+					Name:             part.ToolCall.Name,
+					Arguments:        part.ToolCall.Arguments,
+					ThoughtSignature: part.ToolCall.ThoughtSignature,
 				},
 			}})
 		case part.ToolResult != nil:

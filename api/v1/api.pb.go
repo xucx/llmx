@@ -834,12 +834,13 @@ func (x *ChatContentRefusal) GetText() string {
 }
 
 type ChatContentToolCall struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Arguments     string                 `protobuf:"bytes,3,opt,name=arguments,proto3" json:"arguments,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Id               string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name             string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Arguments        string                 `protobuf:"bytes,3,opt,name=arguments,proto3" json:"arguments,omitempty"`
+	ThoughtSignature string                 `protobuf:"bytes,4,opt,name=thought_signature,json=thoughtSignature,proto3" json:"thought_signature,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ChatContentToolCall) Reset() {
@@ -889,6 +890,13 @@ func (x *ChatContentToolCall) GetName() string {
 func (x *ChatContentToolCall) GetArguments() string {
 	if x != nil {
 		return x.Arguments
+	}
+	return ""
+}
+
+func (x *ChatContentToolCall) GetThoughtSignature() string {
+	if x != nil {
+		return x.ThoughtSignature
 	}
 	return ""
 }
@@ -1276,11 +1284,12 @@ const file_api_v1_api_proto_rawDesc = "" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12*\n" +
 	"\x10thoughtSignature\x18\x02 \x01(\tR\x10thoughtSignature\"(\n" +
 	"\x12ChatContentRefusal\x12\x12\n" +
-	"\x04text\x18\x01 \x01(\tR\x04text\"W\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\"\x84\x01\n" +
 	"\x13ChatContentToolCall\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1c\n" +
-	"\targuments\x18\x03 \x01(\tR\targuments\"S\n" +
+	"\targuments\x18\x03 \x01(\tR\targuments\x12+\n" +
+	"\x11thought_signature\x18\x04 \x01(\tR\x10thoughtSignature\"S\n" +
 	"\x15ChatContentToolResult\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +

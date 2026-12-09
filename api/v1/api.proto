@@ -95,6 +95,7 @@ message ChatContentToolCall {
   string id = 1;
   string name = 2;
   string arguments = 3;
+  string thought_signature = 4;
 }
 
 message ChatContentToolResult {

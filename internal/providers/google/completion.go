@@ -214,18 +214,13 @@ func toChatContents(messages []*types.Message) ([]*genai.Content, *contentsOpt, 
 			return nil, nil, fmt.Errorf("role %v not supported", msg.Role)
 		}
 
-		var thoughtSignature []byte
-
 		for _, part := range msg.Parts {
 			var toPart *genai.Part
 			switch {
 			case part.Reasoning != nil:
-				if part.Reasoning.ThoughtSignature != "" {
-					var err error
-					thoughtSignature, err = base64.StdEncoding.DecodeString(part.Reasoning.ThoughtSignature)
-					if err != nil {
-						return nil, nil, fmt.Errorf("decode google thought signature: %w", err)
-					}
+				thoughtSignature, err := base64.StdEncoding.DecodeString(part.Reasoning.ThoughtSignature)
+				if err != nil {
+					return nil, nil, fmt.Errorf("decode google thought signature: %w", err)
 				}
 				toPart = &genai.Part{
 					Thought:          true,
@@ -237,10 +232,7 @@ func toChatContents(messages []*types.Message) ([]*genai.Content, *contentsOpt, 
 				if msg.Role != types.MessageRoleAssistant {
 					text = part.Text.TextWithInstruction()
 				}
-				toPart = &genai.Part{
-					Text:             text,
-					ThoughtSignature: thoughtSignature,
-				}
+				toPart = &genai.Part{Text: text}
 			case part.Refusal != nil:
 				toPart = &genai.Part{Text: part.Refusal.Text}
 			case part.ImageURL != nil:
@@ -287,6 +279,10 @@ func toChatContents(messages []*types.Message) ([]*genai.Content, *contentsOpt, 
 				args := map[string]any{}
 				if err := json.Unmarshal([]byte(part.ToolCall.Arguments), &args); err != nil {
 					return nil, nil, err
+				}
+				thoughtSignature, err := base64.StdEncoding.DecodeString(part.ToolCall.ThoughtSignature)
+				if err != nil {
+					return nil, nil, fmt.Errorf("%w: decode google tool call thought signature: %w", types.ErrInvalidMessage, err)
 				}
 
 				toPart = &genai.Part{
@@ -369,29 +365,21 @@ func mergeChatStreamCompletion(to *genai.GenerateContentResponse, delta *genai.G
 			parts := candidate.Content.Parts
 			for _, p := range c.Content.Parts {
 
-				//merge text
-				if p.Text != "" || len(p.ThoughtSignature) != 0 {
-					mergerd := false
-					for _, v := range parts {
-						if v.Thought == p.Thought {
-							v.Text += p.Text
-							v.ThoughtSignature = p.ThoughtSignature
-							mergerd = true
-							break
-						}
-					}
-
-					if !mergerd {
-						parts = append(parts, &genai.Part{
-							Thought:          p.Thought,
-							ThoughtSignature: p.ThoughtSignature,
-							Text:             p.Text,
-						})
-					}
-				}
-
+				// Keep structured parts and their signatures intact.
 				if p.FunctionCall != nil || p.InlineData != nil || p.FileData != nil {
 					parts = append(parts, p)
+					continue
+				}
+				if p.Text != "" || len(p.ThoughtSignature) != 0 {
+					if len(parts) > 0 {
+						last := parts[len(parts)-1]
+						if last.Text != "" && last.Thought == p.Thought && len(last.ThoughtSignature) == 0 {
+							last.Text += p.Text
+							last.ThoughtSignature = p.ThoughtSignature
+							continue
+						}
+					}
+					parts = append(parts, &genai.Part{Text: p.Text, Thought: p.Thought, ThoughtSignature: p.ThoughtSignature})
 				}
 			}
 			candidate.Content.Parts = parts
@@ -471,10 +459,11 @@ func fromChatCompletion(rsp *genai.GenerateContentResponse, delta bool) (*types.
 					id = uuid.NewString()
 				}
 				toolCall := &types.MessageToolCall{
-					ID:        id,
-					Type:      types.ToolTypeFunction,
-					Name:      part.FunctionCall.Name,
-					Arguments: string(args),
+					ID:               id,
+					Type:             types.ToolTypeFunction,
+					Name:             part.FunctionCall.Name,
+					Arguments:        string(args),
+					ThoughtSignature: thoughtSignature,
 				}
 				message.Parts = append(message.Parts, &types.MessagePart{ToolCall: toolCall})
 			}

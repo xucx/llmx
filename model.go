@@ -168,7 +168,12 @@ func (x *modelExecutor) Exec(ctx context.Context, s *State, e *Effect) ([]*Event
 		if part == nil {
 			continue
 		}
-		reply.ToolCalls = append(reply.ToolCalls, ToolCall{ID: part.ID, Name: part.Name, Arguments: part.Arguments})
+		reply.ToolCalls = append(reply.ToolCalls, ToolCall{
+			ID:               part.ID,
+			Name:             part.Name,
+			Arguments:        part.Arguments,
+			ThoughtSignature: part.ThoughtSignature,
+		})
 	}
 	events := append(mctx.appended, NewReplyEvent(reply), NewUsageEvent(call.BaseSeq, call.Model, completion.Usage))
 	return events, nil
