@@ -3,6 +3,7 @@ package llmx
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 
 	"github.com/google/uuid"
@@ -34,6 +35,7 @@ type Event struct {
 	Patch      *Patch      `json:"patch,omitempty"`
 	Usage      *Usage      `json:"usage,omitempty"`
 	Stop       *Stop       `json:"stop,omitempty"`
+	Compact    *Compact    `json:"compact,omitempty"`
 }
 
 // InputMode tells when an input joins the conversation.
@@ -192,10 +194,50 @@ type Stop struct {
 	Error  string          `json:"error,omitempty"`
 }
 
+// Compact records that the conversation was compressed before a model call,
+// and splits the Session there: the model no longer sees what came before
+// Carry, only Summary. The event holds everything needed to go on from the
+// split, so a Session may load it in place of the events up to BaseSeq (see
+// Session.Load).
+type Compact struct {
+	// BaseSeq is the Session seq the compressing model call was made from:
+	// the events up to it are what the Compact stands for. It is not the seq
+	// of the event itself, which is appended with the reply of that call
+	// and may follow inputs that arrived meanwhile.
+	BaseSeq int64 `json:"baseSeq"`
+	// Summary is the message the model sees in place of the conversation
+	// before Carry. Its ID is the ID of the event.
+	Summary *types.Message `json:"summary"`
+	// Carry is the step the model had not answered yet (see
+	// State.Unanswered), copied as is and in conversation order.
+	Carry []*Event `json:"carry"`
+	// State is what Fold had derived at BaseSeq, apart from the conversation.
+	State *Snapshot `json:"state"`
+}
+
+// Snapshot is the part of a State that events older than a Compact can still
+// change, saved so Fold can start from the Compact. A compression happens
+// right before a model call: no tool call is pending and no Stop closes the
+// round, so neither is saved.
+type Snapshot struct {
+	Turns int `json:"turns,omitempty"`
+	// Inputs are the events of State.Inputs; Held names those waiting for
+	// the reply that was in flight.
+	Inputs []*Event `json:"inputs,omitempty"`
+	Held   []string `json:"held,omitempty"`
+	// Tools is never omitted, for the reason given on Input.Tools.
+	Tools       []ToolSpec        `json:"tools"`
+	Model       string            `json:"model,omitempty"`
+	ReasonLevel *int              `json:"reasonLevel,omitempty"`
+	KV          map[string]string `json:"kv,omitempty"`
+	Round       string            `json:"round,omitempty"`
+}
+
 // ---- deterministic IDs ----
 
 func ReplyID(baseSeq int64) string      { return "reply:" + strconv.FormatInt(baseSeq, 10) }
 func UsageID(baseSeq int64) string      { return "usage:" + strconv.FormatInt(baseSeq, 10) }
+func CompactID(baseSeq int64) string    { return "compact:" + strconv.FormatInt(baseSeq, 10) }
 func ToolResultID(callID string) string { return "tool:" + callID }
 func ToolAskID(callID string) string    { return "ask:" + callID }
 func ToolAnswerID(callID string) string { return "answer:" + callID }
@@ -256,6 +298,23 @@ func NewStopErrorEvent(id string, err error) *Event {
 	}
 }
 
+// NewCompactEvent compresses the conversation of s: summary stands for
+// everything before the step the model has not answered yet. s must be the
+// state a model call is made from.
+func NewCompactEvent(s *State, summary *types.Message) *Event {
+	id := CompactID(s.Seq)
+	summary = summary.Clone()
+	if summary != nil {
+		summary.ID = id
+	}
+	return &Event{ID: id, Compact: &Compact{
+		BaseSeq: s.Seq,
+		Summary: summary,
+		Carry:   slices.Clone(s.Unanswered()),
+		State:   s.snapshot(),
+	}}
+}
+
 // ---- validation ----
 
 func (e *Event) Validate() error {
@@ -269,6 +328,7 @@ func (e *Event) Validate() error {
 	for _, present := range []bool{
 		e.Input != nil, e.Reply != nil, e.ToolResult != nil, e.ToolAsk != nil,
 		e.ToolAnswer != nil, e.Patch != nil, e.Usage != nil, e.Stop != nil,
+		e.Compact != nil,
 	} {
 		if present {
 			fields++
@@ -310,6 +370,32 @@ func (e *Event) Validate() error {
 	case e.Stop != nil:
 		if e.Stop.Reason == "" {
 			return fmt.Errorf("event %q stop reason is empty", e.ID)
+		}
+	case e.Compact != nil:
+		return e.Compact.validate(e.ID)
+	}
+	return nil
+}
+
+func (c *Compact) validate(id string) error {
+	if err := c.Summary.Validate(); err != nil {
+		return fmt.Errorf("event %q compact summary: %w", id, err)
+	}
+	if c.State == nil {
+		return fmt.Errorf("event %q compact state is nil", id)
+	}
+	// Fold finds where the model context starts by the first carried event.
+	if len(c.Carry) == 0 {
+		return fmt.Errorf("event %q compact carries nothing", id)
+	}
+	for index, event := range c.Carry {
+		if event == nil || event.ID == "" || event.Input == nil && event.Reply == nil && event.ToolResult == nil {
+			return fmt.Errorf("event %q compact carry %d is not a conversation event", id, index)
+		}
+	}
+	for index, event := range c.State.Inputs {
+		if event == nil || event.ID == "" || event.Input == nil {
+			return fmt.Errorf("event %q compact waiting input %d is not an input event", id, index)
 		}
 	}
 	return nil
@@ -431,7 +517,39 @@ func (e *Event) Clone() *Event {
 		value := *e.Stop
 		clone.Stop = &value
 	}
+	clone.Compact = e.Compact.Clone()
 	return clone
+}
+
+func (c *Compact) Clone() *Compact {
+	if c == nil {
+		return nil
+	}
+	clone := &Compact{BaseSeq: c.BaseSeq, Summary: c.Summary.Clone(), Carry: cloneEvents(c.Carry)}
+	if c.State != nil {
+		state := *c.State
+		state.Inputs = cloneEvents(c.State.Inputs)
+		state.Held = slices.Clone(c.State.Held)
+		state.Tools = cloneToolSpecs(c.State.Tools)
+		if c.State.ReasonLevel != nil {
+			level := *c.State.ReasonLevel
+			state.ReasonLevel = &level
+		}
+		state.KV = maps.Clone(c.State.KV)
+		clone.State = &state
+	}
+	return clone
+}
+
+func cloneEvents(events []*Event) []*Event {
+	if events == nil {
+		return nil
+	}
+	clones := make([]*Event, len(events))
+	for index, event := range events {
+		clones[index] = event.Clone()
+	}
+	return clones
 }
 
 func (i *Input) Clone() *Input {

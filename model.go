@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -53,6 +54,16 @@ type ModelContext interface {
 	// Append records events alongside the reply, ahead of it: a state patch
 	// an interceptor wants replayed next time, for instance.
 	Append(events ...*Event) error
+	// Unanswered is the last step of the conversation, the one this call
+	// answers (see State.Unanswered). Compact keeps it and replaces what
+	// precedes it.
+	Unanswered() []*Event
+	// Compact records, alongside the reply and ahead of it, that summary now
+	// stands for the conversation before Unanswered: later calls see it
+	// instead (see Compact). The request of this call is not touched; the
+	// caller sets the messages the summary leaves. A call compacts at most
+	// once.
+	Compact(summary *types.Message) error
 }
 
 // ModelHandler performs the model call of its context. When interrupted, it
@@ -237,6 +248,24 @@ func (c *modelContext) Append(events ...*Event) error {
 	c.mu.Lock()
 	c.appended = append(c.appended, events...)
 	c.mu.Unlock()
+	return nil
+}
+
+func (c *modelContext) Unanswered() []*Event { return c.state.Unanswered() }
+
+func (c *modelContext) Compact(summary *types.Message) error {
+	event := NewCompactEvent(c.state, summary)
+	if err := event.Validate(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A second Compact would take the same ID and reject the whole outcome
+	// of the call.
+	if slices.ContainsFunc(c.appended, func(appended *Event) bool { return appended.Compact != nil }) {
+		return fmt.Errorf("model call compacted already")
+	}
+	c.appended = append(c.appended, event)
 	return nil
 }
 

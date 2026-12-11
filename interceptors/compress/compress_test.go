@@ -2,8 +2,8 @@ package compress
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,526 +13,195 @@ import (
 	"github.com/xucx/llmx/types"
 )
 
-// testProvider answers every completion with complete, which sees the history
-// the model was sent.
+// exchange is one completion the provider was asked for.
+type exchange struct {
+	messages []*types.Message
+	streamed bool
+}
+
+// summarized returns the history of a summary call: its messages without the
+// closing request.
+func (e exchange) summarized() []*types.Message { return e.messages[:len(e.messages)-1] }
+
 type testProvider struct {
 	types.ProviderNop
-	complete func([]*types.Message) *types.Completion
+	complete func(exchange) (*types.Completion, error)
 }
 
 func (p testProvider) Completion(
 	_ context.Context,
 	_ string,
 	messages []*types.Message,
-	_ ...types.CompletionOption,
+	options ...types.CompletionOption,
 ) (*types.Completion, error) {
-	return p.complete(messages), nil
+	opts := types.ApplyCompletionOptions(&types.CompletionOptions{}, options...)
+	return p.complete(exchange{
+		messages: messages,
+		streamed: opts.StreamingFunc != nil || opts.StreamingAccFunc != nil,
+	})
 }
 
-func fixedCompletion(completion *types.Completion) func([]*types.Message) *types.Completion {
-	return func([]*types.Message) *types.Completion { return completion }
+// modelScript plays the model: it records the summary calls and the model calls
+// apart, and answers them with summarize and answer. By default a summary is
+// a snapshot and an answer is "done" with a small context size.
+type modelScript struct {
+	mu        sync.Mutex
+	summaries []exchange
+	calls     []exchange
+	summarize func(exchange) (*types.Completion, error)
+	answer    func(exchange) (*types.Completion, error)
 }
 
-// newTestModels registers one model "fake" with a 100 token window.
-func newTestModels(
-	t *testing.T,
-	complete func([]*types.Message) *types.Completion,
-) *llmx.Models {
+func (s *modelScript) complete(e exchange) (*types.Completion, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e.messages[len(e.messages)-1].Text() == summaryRequest {
+		s.summaries = append(s.summaries, e)
+		if s.summarize != nil {
+			return s.summarize(e)
+		}
+		return text("<state_snapshot>snapshot</state_snapshot>", 0), nil
+	}
+	s.calls = append(s.calls, e)
+	if s.answer != nil {
+		return s.answer(e)
+	}
+	return text("done", 50), nil
+}
+
+// text is a completion saying text, reporting a context of tokens.
+func text(text string, tokens int64) *types.Completion {
+	return &types.Completion{
+		Message: types.NewTextMessage(types.MessageRoleAssistant, text),
+		Usage:   types.CompletionUsage{TotalTokens: tokens},
+	}
+}
+
+// errOverflow is how a provider rejects a context larger than its window.
+var errOverflow = errors.New("This model's maximum context length is 1000 tokens")
+
+// newTestModels registers one model "fake" played by script, with a window
+// of maxToken tokens.
+func newTestModels(t *testing.T, maxToken int64, script *modelScript) *llmx.Models {
 	t.Helper()
 	models := llmx.NewModels()
-	if err := models.RegisterProvider("fake", testProvider{complete: complete}); err != nil {
+	if err := models.RegisterProvider("fake", testProvider{complete: script.complete}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := models.AddModel(llmx.ModelConfig{
 		Name:     "fake",
 		Model:    "fake-provider-model",
 		Provider: "fake",
-		MaxToken: 100,
+		MaxToken: maxToken,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	return models
 }
 
-// errModelStopped reports a round stopped by a failed model call.
-var errModelStopped = errors.New("model call failed")
+// compactedSession loads like a store that reads no further back than the
+// newest Compact.
+type compactedSession struct{ *llmx.MemorySession }
 
-// runAgent drives one input over a session restored from events, with the
-// model wrapped by interceptors, and returns the events appended since.
-func runAgent(
+func (s compactedSession) Load(ctx context.Context) ([]*llmx.Event, int64, error) {
+	events, seq, err := s.MemorySession.Load(ctx)
+	for index := len(events) - 1; index >= 0; index-- {
+		compact := events[index]
+		if compact.Compact == nil {
+			continue
+		}
+		unit := []*llmx.Event{compact}
+		for _, event := range events {
+			if event.Seq > compact.Compact.BaseSeq && event != compact {
+				unit = append(unit, event)
+			}
+		}
+		return unit, seq, err
+	}
+	return events, seq, err
+}
+
+// run sends text to the session and drives it until it is idle, with the
+// model wrapped by interceptors. It returns the ID of the input.
+func run(
 	t *testing.T,
+	session llmx.Session,
 	models *llmx.Models,
-	events []*llmx.Event,
 	text string,
 	tools []*llmx.Tool,
 	interceptors ...llmx.Interceptor,
-) ([]*llmx.Event, error) {
+) string {
 	t.Helper()
+	input := llmx.NewInputEvent(llmx.NewUserInput(llmx.InputQueue, text))
+	if err := session.Append(t.Context(), -1, input); err != nil {
+		t.Fatal(err)
+	}
 	agent := &llmx.Agent{Model: "fake", MaxTurn: 16}
-	local, err := llmx.NewLocal(agent, []llmx.Executor{
+	if _, err := llmx.Drive(t.Context(), session, agent, llmx.DriveOptions{ExitWhenIdle: true},
 		llmx.ModelExecutor(models, llmx.WithInterceptors(interceptors...)),
 		llmx.ToolExecutor(tools...),
-	}, events...)
+		llmx.EmitExecutor(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	return input.ID
+}
+
+// eventsOf returns every event of the session.
+func eventsOf(t *testing.T, session *llmx.MemorySession) []*llmx.Event {
+	t.Helper()
+	events, _, err := session.Load(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer local.Close()
-	since, err := local.Run(t.Context(), llmx.NewUserInput(llmx.InputQueue, text))
-	if err != nil {
-		return since, err
-	}
-	for _, event := range since {
-		if event.Stop != nil && event.Stop.Reason == llmx.StopError {
-			return since, errModelStopped
+	return events
+}
+
+func compactsOf(events []*llmx.Event) []*llmx.Event {
+	var compacts []*llmx.Event
+	for _, event := range events {
+		if event.Compact != nil {
+			compacts = append(compacts, event)
 		}
 	}
-	return since, nil
+	return compacts
 }
 
-// longToolHistory is a tool call and its long result, followed by a usage that
-// fills the whole context window. The result is final, so the restored
-// session is idle until an input arrives.
-func longToolHistory() []*llmx.Event {
-	return []*llmx.Event{
-		llmx.NewReplyEvent(&llmx.Reply{
-			ToolCalls: []llmx.ToolCall{{ID: "call", Name: "long_tool", Arguments: "{}"}},
-		}),
-		llmx.NewToolResultEvent(&llmx.ToolResult{
-			CallID: "call", Name: "long_tool",
-			Value: "a very long tool result that should be omitted",
-			Final: true,
-		}),
-		llmx.NewUsageEvent(0, "fake", types.CompletionUsage{PromptTokens: 100, TotalTokens: 100}),
+// stopOf returns the error the round stopped with, or "".
+func stopOf(events []*llmx.Event) string {
+	for _, event := range events {
+		if event.Stop != nil && event.Stop.Reason == llmx.StopError {
+			return event.Stop.Error
+		}
 	}
+	return ""
 }
 
-// filler makes a message long enough that a summary bridge is shorter than it.
+func idsOf(messages []*types.Message) []string {
+	ids := make([]string, 0, len(messages))
+	for _, message := range messages {
+		ids = append(ids, message.ID)
+	}
+	return ids
+}
+
+// filler makes a message long enough that a summary bridge is shorter than
+// it: about 700 estimated tokens.
 var filler = strings.Repeat("filler ", 400)
 
-// latestInput is the newest user message, which a compression always keeps.
+// answered is a finished exchange as a session holds it: a question, a long
+// answer and the context size the model reported for it.
+func answered(tokens int64) []*llmx.Event {
+	return []*llmx.Event{
+		{ID: "first", Input: llmx.NewUserInput(llmx.InputQueue, "first question")},
+		llmx.NewReplyEvent(&llmx.Reply{BaseSeq: 1, Text: "first answer " + filler}),
+		llmx.NewUsageEvent(1, "fake", types.CompletionUsage{TotalTokens: tokens}),
+	}
+}
+
+// latestInput is the message a model call answers, which a compression keeps.
 func latestInput() *types.Message {
 	return types.NewTextMessage(types.MessageRoleUser, "latest")
-}
-
-func toolResultsOf(messages []*types.Message) []string {
-	results := make([]string, 0)
-	for _, message := range messages {
-		for _, part := range message.Parts {
-			if part.ToolResult != nil {
-				results = append(results, part.ToolResult.Result)
-			}
-		}
-	}
-	return results
-}
-
-// omitOptions keeps only the newest message and omits every older tool result
-// as soon as any context size is reported.
-var omitOptions = Options{
-	KeepRecent:        1,
-	ToolResultLevel:   1,
-	ToolResultReplace: "omitted",
-}
-
-// recordedCompressions returns the compressions recorded by patch events.
-func recordedCompressions(t *testing.T, events []*llmx.Event) []*compression {
-	t.Helper()
-	var compressions []*compression
-	for _, event := range events {
-		if event.Patch == nil {
-			continue
-		}
-		for key, value := range event.Patch.KV {
-			if !strings.HasPrefix(key, compressionStatePrefix) {
-				continue
-			}
-			compression := &compression{}
-			if err := json.Unmarshal([]byte(value), compression); err != nil {
-				t.Fatal(err)
-			}
-			compressions = append(compressions, compression)
-		}
-	}
-	return compressions
-}
-
-// rawHistory records the tool results of the messages it is handed.
-func rawHistory(seen *[]string) llmx.Interceptor {
-	return llmx.InterceptorFunc(func(next llmx.ModelHandler) llmx.ModelHandler {
-		return func(ctx llmx.ModelContext) (*types.Completion, error) {
-			*seen = toolResultsOf(ctx.Request().Messages)
-			return next(ctx)
-		}
-	})
-}
-
-func record(t *testing.T, index int, recorded *compression) *llmx.Event {
-	t.Helper()
-	data, err := json.Marshal(recorded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return llmx.NewPatchEvent(map[string]string{
-		compressionStatePrefix + strconv.Itoa(index): string(data),
-	}, false)
-}
-
-func TestCompressRecordsBeforeTheModelCall(t *testing.T) {
-	var seen, raw []string
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		seen = toolResultsOf(messages)
-		return &types.Completion{
-			Message: types.NewTextMessage(types.MessageRoleAssistant, "done"),
-		}
-	})
-
-	since, err := runAgent(t, models, longToolHistory(), "latest", nil, rawHistory(&raw), New(models, omitOptions))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(seen) != 1 || seen[0] != "omitted" {
-		t.Fatalf("compressed history was not sent to the model: %+v", seen)
-	}
-	// user input, the recorded compression, then the reply.
-	if len(since) < 3 || since[0].Input == nil || since[1].Patch == nil || since[2].Reply == nil {
-		t.Fatalf("compression was not recorded before the reply: %+v", since)
-	}
-	compressions := recordedCompressions(t, since[1:2])
-	if len(compressions) != 1 ||
-		compressions[0].ToolResult == nil ||
-		compressions[0].ToolResult.Result != "omitted" {
-		t.Fatalf("unexpected recorded compression: %+v", compressions)
-	}
-	// The session itself stays whole: an interceptor registered before
-	// compress still sees the original tool result.
-	if len(raw) != 1 || raw[0] == "omitted" {
-		t.Fatalf("session history was compressed: %+v", raw)
-	}
-}
-
-func TestCompressionReplaysFromTheEventLog(t *testing.T) {
-	var mu sync.Mutex
-	var seen [][]string
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		mu.Lock()
-		seen = append(seen, toolResultsOf(messages))
-		mu.Unlock()
-		return &types.Completion{
-			Message: types.NewTextMessage(types.MessageRoleAssistant, "done"),
-		}
-	})
-
-	history := longToolHistory()
-	first, err := runAgent(t, models, history, "first", nil, New(models, omitOptions))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := len(recordedCompressions(t, first)); got != 1 {
-		t.Fatalf("first run recorded %d compressions, want 1", got)
-	}
-
-	stored := append(append([]*llmx.Event(nil), history...), first...)
-	second, err := runAgent(t, models, stored, "second", nil, New(models, omitOptions))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := len(recordedCompressions(t, second)); got != 0 {
-		t.Fatalf("restored history was compressed again: %d", got)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(seen) != 2 ||
-		len(seen[0]) != 1 || seen[0][0] != "omitted" ||
-		len(seen[1]) != 1 || seen[1][0] != "omitted" {
-		t.Fatalf("recorded compression was not replayed: %+v", seen)
-	}
-}
-
-// A tool-result compression committed before a summary may reach into the tail
-// the summary kept: replay must apply it, not skip to the summary.
-func TestReplayAppliesToolResultCompressionsReachingPastTheSummary(t *testing.T) {
-	var mu sync.Mutex
-	var seen []string
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		mu.Lock()
-		seen = toolResultsOf(messages)
-		mu.Unlock()
-		return &types.Completion{
-			Message: types.NewTextMessage(types.MessageRoleAssistant, "done"),
-		}
-	})
-
-	old := llmx.NewInputEvent(llmx.NewUserInput(llmx.InputQueue, "old"))
-	// The reply was made from seq 1, after the old input.
-	toolCall := llmx.NewReplyEvent(&llmx.Reply{
-		BaseSeq:   1,
-		ToolCalls: []llmx.ToolCall{{ID: "call", Name: "long_tool", Arguments: "{}"}},
-	})
-	toolResult := llmx.NewToolResultEvent(&llmx.ToolResult{
-		CallID: "call", Name: "long_tool",
-		Value: "a very long tool result that should be omitted",
-		Final: true,
-	})
-	// Both compressions were decided on the reported size, so none is
-	// generated: the model sees the replay alone.
-	history := []*llmx.Event{
-		old, toolCall, toolResult,
-		record(t, 0, &compression{
-			ToolResult:     &toolResultCompression{Result: "omitted"},
-			UntilMessageID: toolResult.ID,
-			Tokens:         100,
-		}),
-		record(t, 1, &compression{
-			Summary:        types.NewTextMessage(types.MessageRoleUser, "bridge"),
-			UntilMessageID: old.ID,
-			Tokens:         100,
-		}),
-		llmx.NewUsageEvent(0, "fake", types.CompletionUsage{PromptTokens: 100, TotalTokens: 100}),
-	}
-
-	since, err := runAgent(t, models, history, "latest", nil, New(models, omitOptions))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := len(recordedCompressions(t, since)); got != 0 {
-		t.Fatalf("replay generated %d compressions, want 0", got)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(seen) != 1 || seen[0] != "omitted" {
-		t.Fatalf("tool-result compression before the summary was not replayed: %+v", seen)
-	}
-}
-
-func TestCompressionSurvivesAFailedModelCall(t *testing.T) {
-	fail := true
-	calls := 0
-	var seen []string
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		calls++
-		seen = toolResultsOf(messages)
-		if fail {
-			return nil // the model call fails: no message
-		}
-		return &types.Completion{
-			Message: types.NewTextMessage(types.MessageRoleAssistant, "done"),
-		}
-	})
-	withSummary := omitOptions
-	withSummary.SummaryLevel = 0.5
-
-	history := longToolHistory()
-	first, err := runAgent(t, models, history, "latest", nil, New(models, omitOptions))
-	if err == nil {
-		t.Fatal("the failed model call was not reported")
-	}
-	if got := len(recordedCompressions(t, first)); got != 1 {
-		t.Fatalf("the compression was not recorded before the model call: %d", got)
-	}
-
-	// Restored from what was appended, the session replays the compression.
-	// No model call reported a size since, so it does not compress again --
-	// the summary level would otherwise trigger on the stale size.
-	fail = false
-	second, err := runAgent(t, models, append(history, first...), "again", nil, New(models, withSummary))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := len(recordedCompressions(t, second)); got != 0 || calls != 2 {
-		t.Fatalf("compressed again on a stale size: compressions=%d calls=%d", got, calls)
-	}
-	if len(seen) != 1 || seen[0] != "omitted" {
-		t.Fatalf("the recorded compression was not replayed: %v", seen)
-	}
-}
-
-func TestContextTokensIsTheNewestUsage(t *testing.T) {
-	events := []*llmx.Event{
-		llmx.NewUsageEvent(1, "fake", types.CompletionUsage{TotalTokens: 10}),
-		llmx.NewInputEvent(llmx.NewUserInput(llmx.InputQueue, "hi")),
-		llmx.NewUsageEvent(2, "fake", types.CompletionUsage{TotalTokens: 20}),
-	}
-	if got := contextTokens(events); got != 20 {
-		t.Fatalf("contextTokens = %d, want 20", got)
-	}
-}
-
-func TestCompressReportsOneToolResultCompression(t *testing.T) {
-	models := newTestModels(t, nil)
-	toolResult := types.NewToolResultMessage(
-		"call",
-		"tool",
-		"a long historical tool result",
-		"",
-	)
-
-	compression, err := compress(t.Context(), models, &compressInput{
-		Model:    "fake",
-		Messages: []*types.Message{toolResult, latestInput()},
-		Tokens:   100,
-		Options:  &omitOptions,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if compression == nil || compression.ToolResult == nil ||
-		compression.ToolResult.Result != "omitted" ||
-		compression.UntilMessageID != toolResult.ID {
-		t.Fatalf("unexpected compression: %+v", compression)
-	}
-
-	compressed, changed, err := apply([]*types.Message{toolResult}, compression)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !changed || compressed[0].Parts[0].ToolResult.Result != "omitted" {
-		t.Fatalf("unexpected compressed result: %+v", compressed)
-	}
-}
-
-func TestCompressSkipsAToolResultCompressionThatChangesNothing(t *testing.T) {
-	models := newTestModels(t, nil)
-	compression, err := compress(t.Context(), models, &compressInput{
-		Model: "fake",
-		Messages: []*types.Message{
-			types.NewToolResultMessage("call", "tool", "short", ""),
-			latestInput(),
-		},
-		Tokens:  100,
-		Options: &omitOptions,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if compression != nil {
-		t.Fatalf("a compression that changes nothing was reported: %+v", compression)
-	}
-}
-
-func TestCompressDoesNotChangeTheHistoryItIsGiven(t *testing.T) {
-	models := newTestModels(t, nil)
-	toolResult := types.NewToolResultMessage(
-		"call",
-		"tool",
-		"a long historical tool result",
-		"",
-	)
-	history := []*types.Message{toolResult, latestInput()}
-
-	if _, err := compress(t.Context(), models, &compressInput{
-		Model:    "fake",
-		Messages: history,
-		Tokens:   100,
-		Options:  &omitOptions,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if history[0] != toolResult ||
-		toolResult.Parts[0].ToolResult.Result != "a long historical tool result" {
-		t.Fatalf("compress changed the input history: %+v", history)
-	}
-}
-
-func TestCompressUsesOnlyInputTokensToDecide(t *testing.T) {
-	models := newTestModels(t, nil)
-
-	compression, err := compress(t.Context(), models, &compressInput{
-		Model: "fake",
-		Messages: []*types.Message{types.NewToolResultMessage(
-			"call",
-			"tool",
-			"a very long historical tool result that would otherwise be estimated",
-			"",
-		), latestInput()},
-		Options: &omitOptions,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if compression != nil {
-		t.Fatalf("compression ignored zero input tokens: %+v", compression)
-	}
-}
-
-func TestCompressSummaryReplacesTheCoveredRange(t *testing.T) {
-	models := newTestModels(t, fixedCompletion(&types.Completion{
-		Message: types.NewTextMessage(types.MessageRoleAssistant, "summary"),
-	}))
-
-	old := types.NewTextMessage(types.MessageRoleAssistant, "old "+filler)
-	compression, err := compress(t.Context(), models, &compressInput{
-		Model:    "fake",
-		Messages: []*types.Message{old, latestInput()},
-		Tokens:   90,
-		Options:  &Options{SummaryLevel: 0.5, KeepRecent: 1},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if compression == nil || compression.Summary == nil ||
-		compression.UntilMessageID != old.ID {
-		t.Fatalf("unexpected compression: %+v", compression)
-	}
-	// The bridge is new history, so it must not reuse the id of a message the
-	// summary replaced.
-	if compression.Summary.ID == old.ID ||
-		!strings.Contains(compression.Summary.Text(), "summary") {
-		t.Fatalf("unexpected summary bridge: %+v", compression.Summary)
-	}
-}
-
-func TestCompressSummaryKeepsUserPromptsAcrossRepeatedSummaries(t *testing.T) {
-	models := newTestModels(t, fixedCompletion(&types.Completion{
-		Message: types.NewTextMessage(types.MessageRoleAssistant, "summary"),
-	}))
-	summarize := func(history []*types.Message) *types.Message {
-		t.Helper()
-		compression, err := compress(t.Context(), models, &compressInput{
-			Model:    "fake",
-			Messages: history,
-			Tokens:   90,
-			Options: &Options{
-				SummaryLevel:     0.5,
-				SummaryBridgeTag: "summary",
-				KeepRecent:       1,
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if compression == nil || compression.Summary == nil {
-			t.Fatalf("unexpected compression: %+v", compression)
-		}
-		compressed, _, err := apply(history, compression)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return compressed[0]
-	}
-
-	first := summarize([]*types.Message{
-		types.NewTextMessage(types.MessageRoleUser, "first question"),
-		types.NewTextMessage(types.MessageRoleAssistant, "first answer "+filler),
-		latestInput(),
-	})
-	second := summarize([]*types.Message{
-		first,
-		types.NewTextMessage(types.MessageRoleUser, "second question"),
-		types.NewTextMessage(types.MessageRoleAssistant, "second answer "+filler),
-		latestInput(),
-	})
-
-	// The second bridge must list the prompts the first bridge replaced, and
-	// must not list the first bridge itself as a prompt.
-	if got, want := second.GetState(summaryUserPromptsState),
-		`["first question","second question"]`; got != want {
-		t.Fatalf("unexpected carried prompts: %s, want %s", got, want)
-	}
-	text := second.Parts[0].Text.TextWithInstruction()
-	if !strings.Contains(text, "- first question") ||
-		!strings.Contains(text, "- second question") {
-		t.Fatalf("bridge lost user prompts: %s", text)
-	}
 }
 
 // toolStep is one assistant tool call and its result.
@@ -544,259 +213,577 @@ func toolStep(id string, result string) []*types.Message {
 	return []*types.Message{call, types.NewToolResultMessage(id, "tool", result, "")}
 }
 
-func estimate(messages ...*types.Message) int64 {
-	var total int64
-	for _, message := range messages {
-		tokens, _ := message.EstimateTokens()
-		total += tokens
+// summarizeAll has the interceptor summarize history, followed by the latest
+// input.
+func summarizeAll(t *testing.T, models *llmx.Models, options Options, history []*types.Message) (*types.Message, error) {
+	t.Helper()
+	interceptor := New(models, options).(*interceptor)
+	model, err := models.GetModel("fake")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return total
+	return interceptor.summarize(t.Context(), model, append(history, latestInput()), len(history))
 }
 
-func TestSplitHistoryRecentCutsInsideOneUserTurn(t *testing.T) {
-	// One request followed by three tool steps: there is no later user
-	// message to cut at, the cut has to fall between steps.
-	history := []*types.Message{types.NewTextMessage(types.MessageRoleUser, "task")}
-	for _, id := range []string{"1", "2", "3"} {
-		history = append(history, toolStep(id, "a tool result of step "+id)...)
-	}
-	lastStep := history[5:]
+func TestCompressesOnceTheContextPassesTheRatio(t *testing.T) {
+	script := &modelScript{}
+	models := newTestModels(t, 1000, script)
+	session := llmx.NewMemorySession(answered(600)...)
 
-	compressible, kept := splitHistoryRecent(history, estimate(lastStep...))
-	if len(compressible) != 5 || len(kept) != 2 || kept[0] != history[5] {
-		t.Fatalf("cut is not before the last step: kept %d messages", len(kept))
-	}
+	latest := run(t, session, models, "latest", nil, New(models, Options{Ratio: 0.5}))
 
-	// A budget the last tool result alone already fills must not cut between
-	// the result and its tool call.
-	_, kept = splitHistoryRecent(history, estimate(history[6]))
-	if kept[0] != history[5] {
-		t.Fatalf("cut separated a tool result from its call: %+v", kept[0])
+	// The model summarized the conversation before the input it is asked,
+	// over a streamed call.
+	if len(script.summaries) != 1 || !script.summaries[0].streamed {
+		t.Fatalf("unexpected summary calls: %+v", script.summaries)
 	}
-
-	// A budget slightly above the last step moves the cut back a whole step.
-	_, kept = splitHistoryRecent(history, estimate(lastStep...)+1)
-	if len(kept) != 4 || kept[0] != history[3] {
-		t.Fatalf("cut is not before the second last step: kept %d messages", len(kept))
+	if got := idsOf(script.summaries[0].summarized()); strings.Join(got, ",") != "first,reply:1" {
+		t.Fatalf("summarized %v, want the answered exchange", got)
+	}
+	// It was then asked with the summary in place of that conversation.
+	if len(script.calls) != 1 || len(script.calls[0].messages) != 2 {
+		t.Fatalf("unexpected model calls: %+v", script.calls)
+	}
+	bridge, kept := script.calls[0].messages[0], script.calls[0].messages[1]
+	if !isBridge(bridge) || !strings.Contains(bridge.Text(), "<state_snapshot>snapshot</state_snapshot>") ||
+		!strings.Contains(bridge.Text(), "- first question") || kept.ID != latest {
+		t.Fatalf("unexpected compressed context: %v", idsOf(script.calls[0].messages))
 	}
 
-	// A history that fits in the budget has nothing to compress.
-	compressible, kept = splitHistoryRecent(history, estimate(history...)+1)
-	if len(compressible) != 0 || len(kept) != len(history) {
-		t.Fatalf("a history within budget was split: %d", len(compressible))
+	// The compression is recorded ahead of the reply, as the split it is.
+	since := eventsOf(t, session)[3:]
+	if len(since) != 4 || since[0].ID != latest || since[1].Compact == nil || since[2].Reply == nil || since[3].Usage == nil {
+		t.Fatalf("unexpected events: %+v", since)
+	}
+	compact := since[1]
+	if compact.ID != "compact:4" || compact.Compact.BaseSeq != 4 || compact.Compact.Summary.ID != compact.ID ||
+		compact.Compact.Summary.Text() != bridge.Text() ||
+		len(compact.Compact.Carry) != 1 || compact.Compact.Carry[0].ID != latest {
+		t.Fatalf("unexpected compact: %+v", compact.Compact)
 	}
 }
 
-func TestSummaryBridgeMarksAnInProgressRequest(t *testing.T) {
-	models := newTestModels(t, fixedCompletion(&types.Completion{
-		Message: types.NewTextMessage(types.MessageRoleAssistant, "snapshot"),
-	}))
-	bridge := func(history []*types.Message) string {
-		t.Helper()
-		compression, err := compress(t.Context(), models, &compressInput{
-			Model:    "fake",
-			Messages: history,
-			Tokens:   90,
-			Options:  &Options{SummaryLevel: 0.5, KeepRecent: 1},
-		})
-		if err != nil {
-			t.Fatal(err)
+func TestContextBelowTheRatioIsLeftAlone(t *testing.T) {
+	for name, options := range map[string]Options{
+		// The reported size decides, however long the messages look.
+		"below the ratio": {Ratio: 0.9},
+		"no ratio":        {},
+	} {
+		script := &modelScript{}
+		models := newTestModels(t, 1000, script)
+		session := llmx.NewMemorySession(answered(600)...)
+		run(t, session, models, "latest", nil, New(models, options))
+		if len(script.summaries) != 0 || len(compactsOf(eventsOf(t, session))) != 0 || len(script.calls) != 1 {
+			t.Fatalf("%s: compressed: summaries=%d calls=%d", name, len(script.summaries), len(script.calls))
 		}
-		if compression == nil || compression.Summary == nil {
-			t.Fatalf("unexpected compression: %+v", compression)
-		}
-		return compression.Summary.Text()
 	}
 
-	task := append(
-		[]*types.Message{types.NewTextMessage(types.MessageRoleUser, "task")},
-		toolStep("1", "result "+filler)...,
-	)
-	task = append(task, types.NewTextMessage(types.MessageRoleAssistant, "working"))
-	if text := bridge(task); !strings.Contains(text, "still in progress") ||
-		!strings.Contains(text, "- task") {
-		t.Fatalf("bridge of a cut inside a request does not mark it in progress: %s", text)
+	// A model without a known window has no ratio to measure against.
+	script := &modelScript{}
+	models := newTestModels(t, 0, script)
+	session := llmx.NewMemorySession(answered(600)...)
+	run(t, session, models, "latest", nil, New(models, Options{Ratio: 0.5}))
+	if len(script.summaries) != 0 || len(script.calls) != 1 {
+		t.Fatalf("compressed for a model without a window: summaries=%d", len(script.summaries))
 	}
+}
 
-	chat := []*types.Message{
-		types.NewTextMessage(types.MessageRoleUser, "question"),
-		types.NewTextMessage(types.MessageRoleAssistant, "answer "+filler),
-		latestInput(),
-	}
-	if text := bridge(chat); strings.Contains(text, "still in progress") {
-		t.Fatalf("bridge of a finished request marks it in progress: %s", text)
+func TestLaterCallsStartFromTheCompact(t *testing.T) {
+	for name, wrap := range map[string]func(*llmx.MemorySession) llmx.Session{
+		"loading every event":             func(s *llmx.MemorySession) llmx.Session { return s },
+		"loading from the newest compact": func(s *llmx.MemorySession) llmx.Session { return compactedSession{s} },
+	} {
+		script := &modelScript{}
+		models := newTestModels(t, 1000, script)
+		memory := llmx.NewMemorySession(answered(600)...)
+		session := wrap(memory)
+		compress := New(models, Options{Ratio: 0.5})
+
+		latest := run(t, session, models, "latest", nil, compress)
+		again := run(t, session, models, "again", nil, compress)
+
+		// The second call sees the recorded summary, then what followed. It
+		// is not compressed again: the size reported since is small.
+		if len(script.calls) != 2 || len(script.summaries) != 1 {
+			t.Fatalf("%s: calls=%d summaries=%d", name, len(script.calls), len(script.summaries))
+		}
+		want := []string{"compact:4", latest, "reply:4", again}
+		if got := idsOf(script.calls[1].messages); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("%s: second call saw %v, want %v", name, got, want)
+		}
+		if script.calls[1].messages[0].Text() != script.calls[0].messages[0].Text() {
+			t.Fatalf("%s: the summary changed between calls", name)
+		}
+		if got := len(compactsOf(eventsOf(t, memory))); got != 1 {
+			t.Fatalf("%s: %d compacts recorded, want 1", name, got)
+		}
 	}
 }
 
 type emptyParam struct{}
 
+func TestCompressKeepsTheStepOfALongRunItAnswers(t *testing.T) {
+	const steps = 3
+	for name, wrap := range map[string]func(*llmx.MemorySession) llmx.Session{
+		"loading every event":             func(s *llmx.MemorySession) llmx.Session { return s },
+		"loading from the newest compact": func(s *llmx.MemorySession) llmx.Session { return compactedSession{s} },
+	} {
+		script := &modelScript{}
+		// Every step reports a context above the ratio.
+		script.answer = func(exchange) (*types.Completion, error) {
+			if len(script.calls) > steps {
+				return text("done", 600), nil
+			}
+			call := toolStep("call-"+strconv.Itoa(len(script.calls)), "")[0]
+			return &types.Completion{Message: call, Usage: types.CompletionUsage{TotalTokens: 600}}, nil
+		}
+		models := newTestModels(t, 1000, script)
+		tool := llmx.MustNewTool("tool", "", func(llmx.ToolContext, *emptyParam) (any, error) {
+			return "result " + filler, nil
+		})
+		memory := llmx.NewMemorySession()
+		run(t, wrap(memory), models, "long task", []*llmx.Tool{tool}, New(models, Options{Ratio: 0.5}))
 
-func TestCompressShrinksALongRunStartedByOneRequest(t *testing.T) {
-	const steps = 4
-	var mu sync.Mutex
-	var calls int
-	var lastSeen []string
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		mu.Lock()
-		defer mu.Unlock()
-		calls++
-		lastSeen = toolResultsOf(messages)
-		// Every call reports a context size above the level, a new one each
-		// time as a growing history would.
-		usage := types.CompletionUsage{TotalTokens: int64(90 + calls)}
-		if calls > steps {
-			return &types.Completion{
-				Message: types.NewTextMessage(types.MessageRoleAssistant, "done"),
-				Usage:   usage,
+		// The whole run is one request. Each call sees the step it answers as
+		// it is, and a summary for the steps before it.
+		if len(script.calls) != steps+1 {
+			t.Fatalf("%s: %d model calls, want %d", name, len(script.calls), steps+1)
+		}
+		last := script.calls[steps].messages
+		if len(last) != 3 || !isBridge(last[0]) ||
+			last[1].Role != types.MessageRoleAssistant || last[2].Role != types.MessageRoleTool {
+			t.Fatalf("%s: last call saw %v", name, idsOf(last))
+		}
+		if result := last[2].Parts[0].ToolResult; result.ID != "call-"+strconv.Itoa(steps) || !strings.Contains(result.Result, filler) {
+			t.Fatalf("%s: the step being answered was not kept as it is: %+v", name, result)
+		}
+		if bridge := last[0].Text(); !strings.Contains(bridge, "still in progress") || !strings.Contains(bridge, "- long task") {
+			t.Fatalf("%s: bridge does not carry the request in progress: %s", name, bridge)
+		}
+		// The first step alone leaves nothing worth summarizing before it; the
+		// two calls after it compress.
+		compacts := compactsOf(eventsOf(t, memory))
+		if len(compacts) != 2 {
+			t.Fatalf("%s: %d compacts recorded, want 2", name, len(compacts))
+		}
+		if got := compacts[1].Compact.Summary.GetState(summaryUserPromptsState); got != `["long task"]` {
+			t.Fatalf("%s: carried prompts = %s", name, got)
+		}
+	}
+}
+
+func TestCompressRetriesOnceWhenTheModelRejectsTheContext(t *testing.T) {
+	// tooLong rejects a context still holding the long answer.
+	tooLong := func(e exchange) (*types.Completion, error) {
+		for _, message := range e.messages {
+			if strings.Contains(message.Text(), filler) {
+				return nil, errOverflow
 			}
 		}
-		return &types.Completion{
-			Message: toolStep("call-"+strconv.Itoa(calls), "")[0],
-			Usage:   usage,
+		return text("done", 50), nil
+	}
+
+	// No window to measure against: the rejection is what triggers.
+	script := &modelScript{answer: tooLong}
+	models := newTestModels(t, 0, script)
+	session := llmx.NewMemorySession(answered(600)...)
+	run(t, session, models, "latest", nil, New(models, Options{Ratio: 0.5}))
+	events := eventsOf(t, session)
+	if len(script.calls) != 2 || len(script.summaries) != 1 || len(compactsOf(events)) != 1 || stopOf(events) != "" {
+		t.Fatalf("not retried compressed: calls=%d summaries=%d stop=%q", len(script.calls), len(script.summaries), stopOf(events))
+	}
+	if got := script.calls[1].messages; len(got) != 2 || !isBridge(got[0]) {
+		t.Fatalf("retry saw %v", idsOf(got))
+	}
+
+	// A failed summary leaves the rejection as the outcome.
+	script = &modelScript{answer: tooLong, summarize: func(exchange) (*types.Completion, error) {
+		return nil, errors.New("boom")
+	}}
+	models = newTestModels(t, 0, script)
+	session = llmx.NewMemorySession(answered(600)...)
+	run(t, session, models, "latest", nil, New(models, Options{}))
+	events = eventsOf(t, session)
+	if len(script.calls) != 1 || len(compactsOf(events)) != 0 || !strings.Contains(stopOf(events), errOverflow.Error()) {
+		t.Fatalf("unexpected outcome: calls=%d stop=%q", len(script.calls), stopOf(events))
+	}
+
+	// A call that already tried ahead of the model does not try again.
+	script = &modelScript{answer: tooLong, summarize: func(exchange) (*types.Completion, error) {
+		return nil, errors.New("boom")
+	}}
+	models = newTestModels(t, 1000, script)
+	session = llmx.NewMemorySession(answered(600)...)
+	run(t, session, models, "latest", nil, New(models, Options{Ratio: 0.5}))
+	events = eventsOf(t, session)
+	if len(script.summaries) != 1 || len(script.calls) != 1 || !strings.Contains(stopOf(events), errOverflow.Error()) {
+		t.Fatalf("unexpected outcome: summaries=%d calls=%d stop=%q", len(script.summaries), len(script.calls), stopOf(events))
+	}
+
+	// Another failure is not a reason to compress.
+	script = &modelScript{answer: func(exchange) (*types.Completion, error) { return nil, errors.New("boom") }}
+	models = newTestModels(t, 0, script)
+	session = llmx.NewMemorySession(answered(600)...)
+	run(t, session, models, "latest", nil, New(models, Options{Ratio: 0.5}))
+	if len(script.summaries) != 0 || len(script.calls) != 1 {
+		t.Fatalf("compressed on an unrelated failure: summaries=%d", len(script.summaries))
+	}
+}
+
+func TestCompressRetryStartsFromTheRequestItHandedOn(t *testing.T) {
+	// An interceptor nearer the model adds to the request of every call.
+	decorate := llmx.InterceptorFunc(func(next llmx.ModelHandler) llmx.ModelHandler {
+		return func(ctx llmx.ModelContext) (*types.Completion, error) {
+			request := ctx.Request()
+			request.Messages = append(request.Messages, types.NewTextMessage(types.MessageRoleUser, "decoration"))
+			ctx.SetRequest(request)
+			return next(ctx)
 		}
 	})
-	tool := llmx.MustNewTool(
-		"tool",
-		"",
-		func(llmx.ToolContext, *emptyParam) (any, error) {
-			return "a long tool result the run no longer needs", nil
+	script := &modelScript{answer: func(e exchange) (*types.Completion, error) {
+		for _, message := range e.messages {
+			if strings.Contains(message.Text(), filler) {
+				return nil, errOverflow
+			}
+		}
+		return text("done", 50), nil
+	}}
+	models := newTestModels(t, 0, script)
+	session := llmx.NewMemorySession(answered(600)...)
+	input := run(t, session, models, "latest", nil, New(models, Options{}), decorate)
+
+	if len(script.calls) != 2 || len(script.summaries) != 1 {
+		t.Fatalf("not retried compressed: calls=%d summaries=%d", len(script.calls), len(script.summaries))
+	}
+	// The summary covers the conversation only, and the retry is decorated
+	// once like any other call.
+	if got := idsOf(script.summaries[0].summarized()); len(got) != 2 || got[0] != "first" {
+		t.Fatalf("summarized %v", got)
+	}
+	got := script.calls[1].messages
+	if len(got) != 3 || !isBridge(got[0]) || got[1].ID != input || got[2].Text() != "decoration" {
+		t.Fatalf("retry saw %v", idsOf(got))
+	}
+}
+
+func TestCompactSurvivesAFailedModelCall(t *testing.T) {
+	script := &modelScript{answer: func(exchange) (*types.Completion, error) { return nil, errors.New("boom") }}
+	models := newTestModels(t, 1000, script)
+	session := llmx.NewMemorySession(answered(600)...)
+	compress := New(models, Options{Ratio: 0.5})
+
+	run(t, session, models, "latest", nil, compress)
+	events := eventsOf(t, session)
+	if len(compactsOf(events)) != 1 || stopOf(events) != "boom" {
+		t.Fatalf("the compact was not kept with the failed call: stop=%q", stopOf(events))
+	}
+
+	// The next call starts from it. No model call reported a size since, so
+	// what is left is estimated, and is small.
+	script.answer = nil
+	run(t, session, models, "again", nil, compress)
+	if len(script.summaries) != 1 || len(compactsOf(eventsOf(t, session))) != 1 {
+		t.Fatalf("compressed again: summaries=%d", len(script.summaries))
+	}
+	if got := script.calls[1].messages; len(got) != 3 || got[0].ID != "compact:4" {
+		t.Fatalf("the recorded compact was not used: %v", idsOf(got))
+	}
+}
+
+func TestFailedSummaryDoesNotFailTheModelCall(t *testing.T) {
+	for name, summarize := range map[string]func(exchange) (*types.Completion, error){
+		"error":      func(exchange) (*types.Completion, error) { return nil, errors.New("boom") },
+		"no message": func(exchange) (*types.Completion, error) { return &types.Completion{}, nil },
+		"no text":    func(exchange) (*types.Completion, error) { return text("", 0), nil },
+		// A summary longer than what it replaces saves nothing.
+		"too long": func(exchange) (*types.Completion, error) { return text(filler+filler, 0), nil },
+	} {
+		script := &modelScript{summarize: summarize}
+		models := newTestModels(t, 1000, script)
+		session := llmx.NewMemorySession(answered(600)...)
+		run(t, session, models, "latest", nil, New(models, Options{Ratio: 0.5}))
+		events := eventsOf(t, session)
+		if stopOf(events) != "" || len(compactsOf(events)) != 0 {
+			t.Fatalf("%s: stop=%q compacts=%d", name, stopOf(events), len(compactsOf(events)))
+		}
+		if len(script.calls) != 1 || len(script.calls[0].messages) != 3 {
+			t.Fatalf("%s: the model was not asked with the context as it is", name)
+		}
+	}
+}
+
+func TestNothingBeforeTheUnansweredStepIsNothingToCompress(t *testing.T) {
+	script := &modelScript{}
+	models := newTestModels(t, 1000, script)
+	session := llmx.NewMemorySession()
+	// The first input alone is estimated above the ratio.
+	run(t, session, models, "task "+filler, nil, New(models, Options{Ratio: 0.5}))
+	if len(script.summaries) != 0 || len(script.calls) != 1 {
+		t.Fatalf("summaries=%d calls=%d", len(script.summaries), len(script.calls))
+	}
+}
+
+func TestSummaryFallsBackWhenTheProviderCannotStream(t *testing.T) {
+	script := &modelScript{summarize: func(e exchange) (*types.Completion, error) {
+		if e.streamed {
+			return nil, fmt.Errorf("%w: streaming", types.ErrUnsupported)
+		}
+		return text("snapshot", 0), nil
+	}}
+	models := newTestModels(t, 1000, script)
+	session := llmx.NewMemorySession(answered(600)...)
+	run(t, session, models, "latest", nil, New(models, Options{Ratio: 0.5}))
+	if len(script.summaries) != 2 || script.summaries[1].streamed || len(compactsOf(eventsOf(t, session))) != 1 {
+		t.Fatalf("no plain summary call after the streamed one was refused: %+v", script.summaries)
+	}
+}
+
+func TestContextTokens(t *testing.T) {
+	question := types.NewTextMessage(types.MessageRoleUser, "question")
+	reply := types.NewTextMessage(types.MessageRoleAssistant, "answer")
+	reply.ID = llmx.ReplyID(1)
+	latest := types.NewTextMessage(types.MessageRoleUser, filler)
+	request := llmx.ModelRequest{
+		Messages: []*types.Message{question, reply, latest},
+		Options: &types.CompletionOptions{
+			Instructions: filler,
+			Tools:        []*types.Tool{types.NewFunctionTool("tool", filler, nil)},
 		},
-	)
-	if _, err := runAgent(t, models, nil, "long task", []*llmx.Tool{tool}, New(models, omitOptions)); err != nil {
-		t.Fatal(err)
 	}
+	after := estimateTokens([]*types.Message{latest})
+	all := estimateTokens(request.Messages)
+	usage := func(baseSeq, tokens int64) *llmx.Event {
+		return llmx.NewUsageEvent(baseSeq, "fake", types.CompletionUsage{TotalTokens: tokens})
+	}
+	compact := &llmx.Event{ID: "compact:1", Compact: &llmx.Compact{}}
 
-	// The whole run is one user turn. Only the newest step is kept, every
-	// older tool result of that same turn is omitted.
-	mu.Lock()
-	defer mu.Unlock()
-	if calls != steps+1 || len(lastSeen) != steps {
-		t.Fatalf("unexpected run: calls=%d results=%v", calls, lastSeen)
+	// The reported size covers the context up to the reply; only what
+	// follows is estimated.
+	if got := contextTokens([]*llmx.Event{usage(1, 300)}, request); got != 300+after {
+		t.Fatalf("contextTokens = %d, want %d", got, 300+after)
 	}
-	for index, result := range lastSeen[:steps-1] {
-		if result != "omitted" {
-			t.Fatalf("tool result %d of the running request was kept: %v", index, lastSeen)
+	// A usage that reports nothing is passed over for the one before it.
+	if got := contextTokens([]*llmx.Event{usage(1, 300), usage(2, 0)}, request); got != 300+after {
+		t.Fatalf("contextTokens = %d, want %d", got, 300+after)
+	}
+	// Without a usable report, everything the request sends is estimated.
+	for name, events := range map[string][]*llmx.Event{
+		"no usage":                 nil,
+		"usage before the compact": {usage(1, 300), compact},
+		"reply not in the request": {usage(7, 300)},
+	} {
+		got := contextTokens(events, request)
+		if got <= all+after || got >= all+3*after {
+			t.Fatalf("%s: contextTokens = %d, want the messages, instructions and tools estimated", name, got)
 		}
 	}
-	if lastSeen[steps-1] == "omitted" {
-		t.Fatalf("the newest tool result was omitted: %v", lastSeen)
+	// The usage of the call that compressed measures the compressed context.
+	if got := contextTokens([]*llmx.Event{compact, usage(1, 300)}, request); got != 300+after {
+		t.Fatalf("contextTokens = %d, want %d", got, 300+after)
 	}
 }
 
-func TestCompressFallsBackWhenAHigherCompressionShrinksNothing(t *testing.T) {
-	models := newTestModels(t, fixedCompletion(&types.Completion{
-		Message: types.NewTextMessage(types.MessageRoleAssistant, "summary"),
-	}))
-	old := types.NewTextMessage(types.MessageRoleAssistant, "old "+filler)
-	// No tool result is left to omit: the tool-result compression, tried first
-	// on equal thresholds, has nothing to shrink and the summary takes over.
-	compression, err := compress(t.Context(), models, &compressInput{
-		Model:    "fake",
-		Messages: []*types.Message{old, latestInput()},
-		Tokens:   90,
-		Options:  &Options{ToolResultLevel: 0.5, SummaryLevel: 0.5, KeepRecent: 1},
-	})
+func TestSummarizesInPartsWhenTheHistoryOverflowsTheModel(t *testing.T) {
+	// fits accepts a summary call of at most limit messages.
+	fits := func(limit int) func(exchange) (*types.Completion, error) {
+		return func(e exchange) (*types.Completion, error) {
+			if len(e.summarized()) > limit {
+				return nil, errOverflow
+			}
+			return text("<state_snapshot>snapshot</state_snapshot>", 0), nil
+		}
+	}
+	history := func() []*types.Message {
+		images := types.NewTextMessage(types.MessageRoleUser, "Images returned by tool tool:")
+		images.ID = "tool:b" + llmx.ImagesMessageSuffix
+		var messages []*types.Message
+		messages = append(messages, types.NewTextMessage(types.MessageRoleUser, "question 0"))
+		messages = append(messages, toolStep("a", "result a")...)
+		messages = append(messages, types.NewTextMessage(types.MessageRoleAssistant, "answer 0"))
+		messages = append(messages, types.NewTextMessage(types.MessageRoleUser, "question 1"))
+		messages = append(messages, toolStep("b", "result b")...)
+		messages = append(messages, images)
+		messages = append(messages, types.NewTextMessage(types.MessageRoleAssistant, "answer 1"))
+		messages = append(messages, types.NewTextMessage(types.MessageRoleUser, "question 2"))
+		messages = append(messages, types.NewTextMessage(types.MessageRoleAssistant, "answer 2"))
+		return messages
+	}
+
+	script := &modelScript{summarize: fits(4)}
+	models := newTestModels(t, 1000, script)
+	bridge, err := summarizeAll(t, models, Options{}, history())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compression == nil || compression.Summary == nil || compression.UntilMessageID != old.ID {
-		t.Fatalf("summary did not take over: %+v", compression)
+	// One bridge stands for the whole history, the prompts of every part
+	// included.
+	if got, want := bridge.GetState(summaryUserPromptsState), `["question 0","question 1","question 2"]`; got != want {
+		t.Fatalf("carried prompts = %s, want %s", got, want)
+	}
+	accepted := 0
+	for _, summary := range script.summaries {
+		part := summary.summarized()
+		if len(part) > 4 {
+			continue
+		}
+		accepted++
+		// No part ends between a tool call and its result or images, and
+		// each takes in more than the bridge of the part before it.
+		calls, results, fresh := 0, 0, 0
+		for _, message := range part {
+			calls += len(message.ToolCalls())
+			if message.Role == types.MessageRoleTool {
+				results++
+			}
+			if !isBridge(message) {
+				fresh++
+			}
+		}
+		last := part[len(part)-1]
+		if calls != results || fresh == 0 || last.Role == types.MessageRoleTool && last.Parts[0].ToolResult.ID == "b" {
+			t.Fatalf("part cuts a tool step or summarizes nothing new: %v", idsOf(part))
+		}
+	}
+	if accepted < 2 {
+		t.Fatalf("history was not summarized in parts: %d accepted calls", accepted)
+	}
+
+	// A history the model takes at once costs one call.
+	script = &modelScript{summarize: fits(100)}
+	models = newTestModels(t, 1000, script)
+	if _, err := summarizeAll(t, models, Options{}, history()); err != nil || len(script.summaries) != 1 {
+		t.Fatalf("summaries=%d err=%v", len(script.summaries), err)
+	}
+
+	// A history no part of which fits fails with the rejection.
+	script = &modelScript{summarize: fits(0)}
+	models = newTestModels(t, 1000, script)
+	if _, err := summarizeAll(t, models, Options{}, history()); !errors.Is(err, errOverflow) {
+		t.Fatalf("err = %v, want the overflow", err)
 	}
 }
 
+func TestHalve(t *testing.T) {
+	bridge := types.NewTextMessage(types.MessageRoleUser, "bridge")
+	bridge.SetState(summaryUserPromptsState, "[]")
+	user := types.NewTextMessage(types.MessageRoleUser, "question")
+	step := toolStep("a", "result")
 
-func TestFailedSummaryFallsBackAndDoesNotFailTheModelCall(t *testing.T) {
-	var seen []string
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		if messages[len(messages)-1].Text() == summaryRequest {
-			return &types.Completion{} // the summary call fails: no message
+	for name, test := range map[string]struct {
+		messages []*types.Message
+		cut      int
+		want     int
+	}{
+		"half way":                       {[]*types.Message{user, user, user, user}, 4, 2},
+		"not before a tool result":       {[]*types.Message{user, step[0], step[1], user}, 4, 1},
+		"after the step when not before": {[]*types.Message{step[0], step[1], user, user}, 3, 2},
+		"more than a lone bridge":        {[]*types.Message{bridge, user, user}, 3, 2},
+		"a lone message":                 {[]*types.Message{user, user}, 1, 0},
+		"a bridge and one message":       {[]*types.Message{bridge, user, user}, 2, 0},
+		"one tool step":                  {[]*types.Message{step[0], step[1], user}, 2, 0},
+	} {
+		if got := halve(test.messages, test.cut); got != test.want {
+			t.Fatalf("%s: halve = %d, want %d", name, got, test.want)
 		}
-		seen = toolResultsOf(messages)
-		return &types.Completion{
-			Message: types.NewTextMessage(types.MessageRoleAssistant, "done"),
-		}
-	})
-	options := omitOptions
-	options.SummaryLevel = 2
-
-	since, err := runAgent(t, models, longToolHistory(), "latest", nil, New(models, options))
-	if err != nil {
-		t.Fatalf("a failed summary failed the model call: %v", err)
-	}
-	compressions := recordedCompressions(t, since)
-	if len(compressions) != 1 || compressions[0].ToolResult == nil {
-		t.Fatalf("did not fall back to the tool-result compression: %+v", compressions)
-	}
-	if len(seen) != 1 || seen[0] != "omitted" {
-		t.Fatalf("the fallback compression was not sent: %v", seen)
 	}
 }
 
-func TestBrokenCompressionDoesNotFailTheModelCall(t *testing.T) {
-	var seen []string
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		seen = toolResultsOf(messages)
-		return &types.Completion{
-			Message: types.NewTextMessage(types.MessageRoleAssistant, "done"),
-		}
-	})
+func TestSummaryKeepsUserPromptsAcrossRepeatedSummaries(t *testing.T) {
+	models := newTestModels(t, 1000, &modelScript{})
+	options := Options{SummaryBridgeTag: "summary"}
 
-	history := append(longToolHistory(), record(t, 0, &compression{
-		ToolResult:     &toolResultCompression{Result: "omitted"},
-		UntilMessageID: "missing",
-	}))
-	since, err := runAgent(t, models, history, "latest", nil, New(models, omitOptions))
+	first, err := summarizeAll(t, models, options, []*types.Message{
+		types.NewTextMessage(types.MessageRoleUser, "first question"),
+		types.NewTextMessage(types.MessageRoleAssistant, "first answer"),
+	})
 	if err != nil {
-		t.Fatalf("a broken compression failed the model call: %v", err)
+		t.Fatal(err)
 	}
-	// Nothing is recorded after a compression that never replays, and the
-	// model gets the history uncompressed.
-	if got := len(recordedCompressions(t, since)); got != 0 {
-		t.Fatalf("compressed after a broken compression: %d", got)
+	second, err := summarizeAll(t, models, options, []*types.Message{
+		first,
+		types.NewTextMessage(types.MessageRoleUser, "second question"),
+		types.NewTextMessage(types.MessageRoleAssistant, "second answer"),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(seen) != 1 || seen[0] == "omitted" {
-		t.Fatalf("unexpected history sent: %v", seen)
+
+	// The second bridge must list the prompts the first bridge replaced, and
+	// must not list the first bridge itself as a prompt.
+	if got, want := second.GetState(summaryUserPromptsState),
+		`["first question","second question"]`; got != want {
+		t.Fatalf("unexpected carried prompts: %s, want %s", got, want)
+	}
+	// With a tag, the bridge is an instruction rather than user text.
+	if second.Text() != "" {
+		t.Fatalf("tagged bridge has user text: %s", second.Text())
+	}
+	bridge := second.Parts[0].Text.TextWithInstruction()
+	if !strings.Contains(bridge, "- first question") || !strings.Contains(bridge, "- second question") {
+		t.Fatalf("bridge lost user prompts: %s", bridge)
+	}
+}
+
+func TestSummaryBridgeMarksAnInProgressRequest(t *testing.T) {
+	models := newTestModels(t, 1000, &modelScript{})
+	interceptor := New(models, Options{}).(*interceptor)
+	model, err := models.GetModel("fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := func(messages []*types.Message, end int) string {
+		t.Helper()
+		bridge, err := interceptor.summarize(t.Context(), model, messages, end)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bridge.Text()
+	}
+
+	// The step being answered continues the request that was summarized.
+	task := append([]*types.Message{types.NewTextMessage(types.MessageRoleUser, "task")}, toolStep("1", "result")...)
+	task = append(task, toolStep("2", "result")...)
+	if text := bridge(task, 3); !strings.Contains(text, "still in progress") || !strings.Contains(text, "- task") {
+		t.Fatalf("bridge of a request being worked on does not mark it in progress: %s", text)
+	}
+
+	chat := []*types.Message{
+		types.NewTextMessage(types.MessageRoleUser, "question"),
+		types.NewTextMessage(types.MessageRoleAssistant, "answer"),
+		latestInput(),
+	}
+	if text := bridge(chat, 2); strings.Contains(text, "still in progress") {
+		t.Fatalf("bridge of a finished request marks it in progress: %s", text)
 	}
 }
 
 func TestSummaryBridgeCarriesTheNewestUserPromptsOnly(t *testing.T) {
-	var sent []*types.Message
-	models := newTestModels(t, func(messages []*types.Message) *types.Completion {
-		sent = messages
-		return &types.Completion{Message: types.NewTextMessage(types.MessageRoleAssistant,
-			"<scratchpad>private notes</scratchpad>\n<state_snapshot>snapshot</state_snapshot>")}
-	})
+	script := &modelScript{summarize: func(exchange) (*types.Completion, error) {
+		return text("<scratchpad>private notes</scratchpad>\n<state_snapshot>snapshot</state_snapshot>", 0), nil
+	}}
+	models := newTestModels(t, 1000, script)
 	var history []*types.Message
 	for index := range summaryUserPromptsLimit + 3 {
 		history = append(history,
 			types.NewTextMessage(types.MessageRoleUser, "question "+strconv.Itoa(index)),
-			types.NewTextMessage(types.MessageRoleAssistant, filler),
+			types.NewTextMessage(types.MessageRoleAssistant, "answer"),
 		)
 	}
-	history = append(history, latestInput())
 
-	compression, err := compress(t.Context(), models, &compressInput{
-		Model:    "fake",
-		Messages: history,
-		Tokens:   90,
-		Options:  &Options{SummaryLevel: 0.5, KeepRecent: 1},
-	})
+	bridge, err := summarizeAll(t, models, Options{}, history)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compression == nil || compression.Summary == nil {
-		t.Fatalf("unexpected compression: %+v", compression)
-	}
-	if got, want := compression.Summary.GetState(summaryUserPromptsState),
+	if got, want := bridge.GetState(summaryUserPromptsState),
 		`["question 3","question 4","question 5","question 6","question 7"]`; got != want {
 		t.Fatalf("carried prompts = %s, want %s", got, want)
 	}
-	text := compression.Summary.Text()
-	if strings.Contains(text, "question 2") || strings.Contains(text, "private notes") ||
+	if text := bridge.Text(); strings.Contains(text, "question 2") || strings.Contains(text, "private notes") ||
 		!strings.Contains(text, "<state_snapshot>snapshot</state_snapshot>") {
 		t.Fatalf("unexpected bridge: %s", text)
 	}
 	// The summary model is asked for the snapshot after the history.
+	sent := script.summaries[0].messages
 	if last := sent[len(sent)-1]; last.Role != types.MessageRoleUser || last.Text() != summaryRequest {
 		t.Fatalf("summary request does not end with the snapshot request: %+v", last)
 	}

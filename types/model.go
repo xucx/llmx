@@ -292,10 +292,17 @@ func (m *Message) EstimateTokens() (int64, int64) {
 			total += utils.EstimateTokens(part.ToolResult.ContentWithInstruction())
 		case part.File != nil:
 			total += utils.EstimateTokens(part.File.Name) + int64(len(part.File.Data))/16
+		case part.ImageURL != nil:
+			total += imageTokens
 		}
 	}
 	return total, reason
 }
+
+// imageTokens estimates one image. Providers bill an image by its size in
+// pixels, from a few hundred tokens to about fifteen hundred, whatever the
+// length of its URL.
+const imageTokens = 1000
 
 func (m *Message) String() string {
 	sb := strings.Builder{}

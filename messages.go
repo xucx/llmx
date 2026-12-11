@@ -8,20 +8,25 @@ import (
 	"github.com/xucx/llmx/types"
 )
 
-// BuildMessages renders the admitted events as the messages a provider
-// takes. Message IDs are the event IDs, so a message maps back to its event
-// (interceptors such as compress rely on it). It is the only place events
-// become provider messages.
+// BuildMessages renders the conversation the model sees as the messages a
+// provider takes: the summary of the newest Compact, if any, then the
+// admitted events it did not cover. Message IDs are the event IDs, so a
+// message maps back to its event (interceptors such as compress rely on it).
+// It is the only place events become provider messages.
 func BuildMessages(s *State) []*types.Message {
 	if s == nil {
 		return nil
 	}
-	messages := make([]*types.Message, 0, len(s.Admitted))
+	visible := s.Admitted[s.Context:]
+	messages := make([]*types.Message, 0, len(visible)+1)
+	if s.Summary != nil {
+		messages = append(messages, s.Summary)
+	}
 	// Images returned by the tool results of the run being rendered. They
 	// wait for the run to end: providers require the results of parallel
 	// tool calls to follow one another, with nothing in between.
 	var images []*types.Message
-	for _, event := range s.Admitted {
+	for _, event := range visible {
 		if message := eventMessage(event); message != nil {
 			if message.Role != types.MessageRoleTool {
 				messages = append(messages, images...)

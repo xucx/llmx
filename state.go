@@ -2,6 +2,9 @@ package llmx
 
 import (
 	"maps"
+	"slices"
+
+	"github.com/xucx/llmx/types"
 )
 
 // PendingCall is a tool call of the newest reply that has no result yet.
@@ -20,13 +23,23 @@ type PendingCall struct {
 // State is the view Fold derives from the events of a Session. It is never
 // stored: every driver folds it again from the events it loads.
 type State struct {
-	// Seq is the seq of the last folded event.
+	// Seq is the highest seq of the folded events.
 	Seq int64
-	// Events are all the folded events, in order.
+	// Events are all the folded events, in order. When Fold started from a
+	// Compact, the events it holds (the carried step, the waiting inputs)
+	// come first, so every event of Admitted and Inputs is still found here.
 	Events []*Event
 	// Admitted holds, in order, the Input, Reply and ToolResult events that
-	// make up the conversation the model sees. BuildMessages renders it.
+	// make up the conversation, as far back as the folded events reach.
 	Admitted []*Event
+	// Summary and Context tell what part of the conversation the model
+	// sees: Summary, set by the newest Compact, followed by the admitted
+	// events from index Context on. BuildMessages renders exactly that.
+	Summary *types.Message
+	Context int
+	// Round is the ID of the newest admitted input with content: the request
+	// the conversation is working on, or worked on last.
+	Round string
 	// Tools are the tools declared by the newest admitted input that
 	// declared any.
 	Tools []ToolSpec
@@ -54,7 +67,10 @@ type State struct {
 	held map[string]struct{}
 }
 
-// Fold derives the State from events, which must be in seq order.
+// Fold derives the State from events: either all the events of a Session in
+// seq order, or a Compact event followed, in seq order, by the other events
+// after its BaseSeq. Both give the same State, except that Admitted and
+// Events reach no further back than what the Compact carries.
 func Fold(events []*Event) *State {
 	s := &State{
 		KV:       map[string]string{},
@@ -62,17 +78,77 @@ func Fold(events []*Event) *State {
 		resolved: map[string]struct{}{},
 		held:     map[string]struct{}{},
 	}
-	for _, event := range events {
+	for index, event := range events {
+		if index == 0 && event != nil && event.Compact != nil {
+			s.restore(event)
+			continue
+		}
 		s.apply(event)
 	}
 	return s
+}
+
+// restore starts the state from a Compact: the conversation is what it
+// carries, the rest is its snapshot.
+func (s *State) restore(event *Event) {
+	compact := event.Compact
+	snapshot := compact.State
+	if snapshot == nil {
+		snapshot = &Snapshot{}
+	}
+	s.Seq = event.Seq
+	s.Events = append(append(append(s.Events, compact.Carry...), snapshot.Inputs...), event)
+	s.Summary = compact.Summary
+	s.Admitted = append(s.Admitted, compact.Carry...)
+	// The calls made before the carried step are forgotten: none was
+	// pending, so a result still to come can only repeat one, and is
+	// dropped either way.
+	for _, carried := range compact.Carry {
+		switch {
+		case carried.Reply != nil:
+			for _, call := range carried.Reply.ToolCalls {
+				s.calls[call.ID] = call
+			}
+		case carried.ToolResult != nil:
+			s.resolved[carried.ToolResult.CallID] = struct{}{}
+		}
+	}
+	s.Turns = snapshot.Turns
+	s.Inputs = append(s.Inputs, snapshot.Inputs...)
+	for _, id := range snapshot.Held {
+		s.held[id] = struct{}{}
+	}
+	s.Tools = snapshot.Tools
+	s.Model = snapshot.Model
+	s.ReasonLevel = snapshot.ReasonLevel
+	maps.Copy(s.KV, snapshot.KV)
+	s.Round = snapshot.Round
+}
+
+// snapshot saves what restore needs besides the conversation.
+func (s *State) snapshot() *Snapshot {
+	snapshot := &Snapshot{
+		Turns:       s.Turns,
+		Inputs:      slices.Clone(s.Inputs),
+		Tools:       s.Tools,
+		Model:       s.Model,
+		ReasonLevel: s.ReasonLevel,
+		KV:          maps.Clone(s.KV),
+		Round:       s.Round,
+	}
+	for _, input := range s.Inputs {
+		if _, held := s.held[input.ID]; held {
+			snapshot.Held = append(snapshot.Held, input.ID)
+		}
+	}
+	return snapshot
 }
 
 func (s *State) apply(event *Event) {
 	if event == nil {
 		return
 	}
-	s.Seq = event.Seq
+	s.Seq = max(s.Seq, event.Seq)
 	s.Events = append(s.Events, event)
 	switch {
 	case event.Input != nil:
@@ -124,8 +200,28 @@ func (s *State) apply(event *Event) {
 	case event.Stop != nil:
 		clear(s.held)
 		s.Stopped = event.Stop
+	case event.Compact != nil:
+		s.compact(event.Compact)
 	}
 	s.admit()
+}
+
+// compact applies a Compact met after the events it stands for: the model
+// context now starts at the first event it carries, behind its summary.
+// Nothing else changes, the events before it were folded already. A Compact
+// carrying an event older than the current context lost a race against a
+// newer one and is ignored.
+func (s *State) compact(compact *Compact) {
+	if len(compact.Carry) == 0 {
+		return
+	}
+	first := compact.Carry[0].ID
+	for index := len(s.Admitted) - 1; index >= s.Context; index-- {
+		if s.Admitted[index].ID == first {
+			s.Summary, s.Context = compact.Summary, index
+			return
+		}
+	}
 }
 
 func (s *State) pending(callID string) *PendingCall {
@@ -206,6 +302,9 @@ func (s *State) admitEvent(event *Event) {
 	s.Admitted = append(s.Admitted, event)
 	s.Turns = 0
 	s.Stopped = nil
+	if input.HasContent() {
+		s.Round = event.ID
+	}
 	if input.Tools != nil {
 		s.Tools = input.Tools
 	}
@@ -250,6 +349,25 @@ func (s *State) NeedsAnswer() bool {
 // the model has something to answer.
 func (s *State) Active() bool {
 	return len(s.Pending) > 0 || s.NeedsAnswer()
+}
+
+// Unanswered returns the last step of the conversation the model sees, the
+// one it has not answered yet: the admitted events after the newest reply,
+// led by that reply when they hold results of the tool calls it made, so a
+// call is never parted from its results. A compression keeps this step as it
+// is and summarizes what precedes it.
+func (s *State) Unanswered() []*Event {
+	start := len(s.Admitted)
+	for start > s.Context && s.Admitted[start-1].Reply == nil {
+		start--
+	}
+	answersCalls := slices.ContainsFunc(s.Admitted[start:], func(event *Event) bool {
+		return event.ToolResult != nil
+	})
+	if answersCalls && start > s.Context {
+		start--
+	}
+	return s.Admitted[start:]
 }
 
 // LastReply returns the newest reply event, or nil.

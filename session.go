@@ -17,8 +17,10 @@ var ErrConflict = errors.New("session conflict")
 // Implementations decide where it lives (memory, a database, a remote
 // service) and must be safe for concurrent use by several drivers.
 type Session interface {
-	// Load returns every event in order and the seq of the last one (zero
-	// when empty).
+	// Load returns the events to fold and the highest seq of the session
+	// (zero when empty): either every event in seq order, or, so a long
+	// session stays cheap to load, the newest Compact event followed in seq
+	// order by the other events after its BaseSeq. Fold takes both.
 	Load(ctx context.Context) ([]*Event, int64, error)
 	// Append adds events in order as one batch, assigning Seq and At. A
 	// negative expectSeq skips the seq check; otherwise the batch is rejected
