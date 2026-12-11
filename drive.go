@@ -133,7 +133,7 @@ func perform(ctx context.Context, state *State, effect *Effect, exec Executor, o
 			// planned next and stops the round itself.
 			return events
 		}
-		return append(events, NewStopEvent("stop:error:"+effect.ID, StopError, err.Error()))
+		return append(events, NewStopErrorEvent("stop:error:"+effect.ID, err))
 	}
 	return events
 }

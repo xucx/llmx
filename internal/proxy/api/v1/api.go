@@ -53,7 +53,7 @@ func (s *ApiService) Chat(ctx context.Context, req *apiv1.ChatRequest) (*apiv1.C
 	completion, err := s.models.Completion(ctx, req.ChatParams.Model, messages, types.CompletionWithOptions(options))
 	if err != nil {
 		logx.Errorw("llm chat fail", "model", req.ChatParams.Model, "error", err)
-		return nil, GrpcInternalError
+		return nil, toGrpcError(err)
 	}
 
 	retCompletion, err := proxy.FromChatCompletion(completion)
@@ -105,7 +105,7 @@ func (s *ApiService) ChatStream(req *apiv1.ChatStreamRequest, stream apiv1.ApiSe
 
 	if err != nil {
 		logx.Warnw("llm stream chat fail", "model", req.ChatParams.Model, "error", err)
-		return GrpcInternalError
+		return toGrpcError(err)
 	}
 
 	fullCompletion, err := proxy.FromChatCompletion(completion)
@@ -216,4 +216,22 @@ func (s *ApiService) initRealtime(stream apiv1.ApiService_ChatRealtimeServer) (t
 	}
 
 	return session, nil
+}
+
+func toGrpcError(err error) error {
+	code := types.ClassifyError(err)
+	switch code {
+	case types.ErrCodeRateLimited, types.ErrCodeQuota:
+		return status.Errorf(codes.ResourceExhausted, "%s", code)
+	case types.ErrCodeOverloaded, types.ErrCodeUnavailable:
+		return status.Errorf(codes.Unavailable, "%s", code)
+	case types.ErrCodeTimeout:
+		return status.Errorf(codes.DeadlineExceeded, "%s", code)
+	case types.ErrCodeAuth:
+		return status.Errorf(codes.Unauthenticated, "%s", code)
+	case types.ErrCodeContextLength, types.ErrCodeContentFilter, types.ErrCodeInvalidRequest:
+		return status.Errorf(codes.InvalidArgument, "%s", code)
+	default:
+		return GrpcInternalError
+	}
 }

@@ -70,6 +70,33 @@ type CompletionRsp struct {
 	SystemFingerprint string              `json:"system_fingerprint,omitempty"`
 	Choices           []*CompletionChoise `json:"choices,omitempty"`
 	Usage             CompletionUsage     `json:"usage,omitempty"`
+	Error             *CompletionRspError `json:"error,omitempty"`
+}
+
+type CompletionRspError struct {
+	Message string `json:"message,omitempty"`
+	Type    string `json:"type,omitempty"`
+	Code    any    `json:"code,omitempty"`
+}
+
+func (e *CompletionRspError) err() error {
+	if e == nil {
+		return nil
+	}
+	var parts []string
+	if e.Type != "" {
+		parts = append(parts, e.Type)
+	}
+	if e.Code != nil && fmt.Sprint(e.Code) != "" && fmt.Sprint(e.Code) != e.Type {
+		parts = append(parts, fmt.Sprint(e.Code))
+	}
+	if e.Message != "" {
+		parts = append(parts, e.Message)
+	}
+	if len(parts) == 0 {
+		return fmt.Errorf("openai completion returned an error object")
+	}
+	return fmt.Errorf("openai error: %s", strings.Join(parts, ": "))
 }
 
 func (p *OpenaiProvider) Completion(ctx context.Context, model string, messages []*types.Message, options ...types.CompletionOption) (*types.Completion, error) {
@@ -131,6 +158,9 @@ loop:
 					return canceled()
 				}
 				return nil, event.Err
+			}
+			if rspErr := event.Data.Error.err(); rspErr != nil {
+				return nil, rspErr
 			}
 
 			mergeDeltaCompletion(rsp, event.Data)
@@ -358,6 +388,9 @@ func (p *OpenaiProvider) fromCompletion(from *CompletionRsp, delta bool) (*types
 	if from == nil {
 		return nil, fmt.Errorf("openai completion is nil")
 	}
+	if rspErr := from.Error.err(); rspErr != nil {
+		return nil, rspErr
+	}
 	to := &types.Completion{
 		ID:    from.ID,
 		Delta: delta,
@@ -431,6 +464,10 @@ func (p *OpenaiProvider) fromCompletion(from *CompletionRsp, delta bool) (*types
 
 		}
 
+		if !delta && len(to.Message.Parts) == 0 && choice.FinishReason == "content_filter" {
+			return nil, types.WithErrorCode(types.ErrCodeContentFilter, fmt.Errorf("openai completion blocked by content_filter"))
+		}
+
 	}
 
 	return to, nil
@@ -461,7 +498,7 @@ func mergeDeltaCompletion(to *CompletionRsp, from *CompletionRsp) {
 		}
 	}
 
-	if choice == nil || choice.Delta == nil {
+	if choice == nil {
 		return
 	}
 
@@ -470,6 +507,12 @@ func mergeDeltaCompletion(to *CompletionRsp, from *CompletionRsp) {
 			Index:   0,
 			Message: &CompletionMessage{},
 		})
+	}
+	if choice.FinishReason != "" {
+		to.Choices[0].FinishReason = choice.FinishReason
+	}
+	if choice.Delta == nil {
+		return
 	}
 	message := to.Choices[0].Message
 

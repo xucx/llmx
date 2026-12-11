@@ -3,8 +3,11 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xucx/llmx/internal/utils"
 	"github.com/xucx/llmx/types"
@@ -33,10 +36,24 @@ func (p *AnthropicProvider) Completion(ctx context.Context, model string, messag
 
 	rsp, err = p.client.Messages.New(ctx, *params)
 	if err != nil {
-		return nil, err
+		return nil, wrapAnthropicError(err)
 	}
 
 	return fromChatCompletion(rsp)
+}
+
+func wrapAnthropicError(err error) error {
+	var apiErr *anthropic.Error
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return err
+	}
+	var retryAfter time.Duration
+	if apiErr.Response != nil {
+		if seconds, parseErr := strconv.ParseInt(apiErr.Response.Header.Get("Retry-After"), 10, 64); parseErr == nil && seconds > 0 {
+			retryAfter = time.Duration(seconds) * time.Second
+		}
+	}
+	return types.WrapProviderError("", apiErr.StatusCode, retryAfter, err)
 }
 
 func toChatParams(model string, messages []*types.Message, opts *types.CompletionOptions) (*anthropic.MessageNewParams, error) {

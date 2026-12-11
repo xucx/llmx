@@ -187,8 +187,9 @@ const (
 // Stop closes the current round: the model is not asked again until a new
 // input is admitted.
 type Stop struct {
-	Reason StopReason `json:"reason"`
-	Error  string     `json:"error,omitempty"`
+	Reason StopReason      `json:"reason"`
+	Code   types.ErrorCode `json:"code,omitempty"`
+	Error  string          `json:"error,omitempty"`
 }
 
 // ---- deterministic IDs ----
@@ -237,6 +238,22 @@ func NewUsageEvent(baseSeq int64, model string, usage types.CompletionUsage) *Ev
 
 func NewStopEvent(id string, reason StopReason, err string) *Event {
 	return &Event{ID: id, Stop: &Stop{Reason: reason, Error: err}}
+}
+
+// NewStopErrorEvent creates a StopError event with both a classified ErrorCode
+// and the raw error text.
+func NewStopErrorEvent(id string, err error) *Event {
+	if err == nil {
+		return &Event{ID: id, Stop: &Stop{Reason: StopError}}
+	}
+	return &Event{
+		ID: id,
+		Stop: &Stop{
+			Reason: StopError,
+			Code:   types.ClassifyError(err),
+			Error:  err.Error(),
+		},
+	}
 }
 
 // ---- validation ----

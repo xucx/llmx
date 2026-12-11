@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 
 	apiv1 "github.com/xucx/llmx/api/v1"
 	v1 "github.com/xucx/llmx/api/v1"
 	"github.com/xucx/llmx/types"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func (p *ProxyProvider) Completion(ctx context.Context, model string, messages []*types.Message, options ...types.CompletionOption) (*types.Completion, error) {
@@ -32,13 +36,13 @@ func (p *ProxyProvider) Completion(ctx context.Context, model string, messages [
 	if opts.StreamingFunc == nil && opts.StreamingAccFunc == nil {
 		rsp, err := client.Chat(ctx, &v1.ChatRequest{ChatParams: chatParams})
 		if err != nil {
-			return nil, err
+			return nil, wrapProxyError(err)
 		}
 		return ToChatCompletion(rsp.ChatCompletion)
 	} else {
 		stream, err := client.ChatStream(ctx, &v1.ChatStreamRequest{ChatParams: chatParams})
 		if err != nil {
-			return nil, fmt.Errorf("api chat stream fail: %w", err)
+			return nil, fmt.Errorf("api chat stream fail: %w", wrapProxyError(err))
 		}
 
 		acc := accChatCompletion{
@@ -62,7 +66,7 @@ func (p *ProxyProvider) Completion(ctx context.Context, model string, messages [
 				if errors.Is(err, io.EOF) {
 					return nil, errors.New("not finished")
 				}
-				return nil, fmt.Errorf("api chat stream recv fail: %w", err)
+				return nil, fmt.Errorf("api chat stream recv fail: %w", wrapProxyError(err))
 			}
 
 			if rsp.ChatCompletion.Delta {
@@ -502,4 +506,53 @@ func ChatOptionsToParams(model string, messages []*types.Message, opts *types.Co
 	}
 
 	return chatParams, nil
+}
+
+func wrapProxyError(err error) error {
+	st, ok := status.FromError(err)
+	if !ok {
+		return err
+	}
+	var (
+		code       types.ErrorCode
+		statusCode int
+	)
+	switch types.ErrorCode(st.Message()) {
+	case types.ErrCodeRateLimited:
+		code, statusCode = types.ErrCodeRateLimited, http.StatusTooManyRequests
+	case types.ErrCodeQuota:
+		code, statusCode = types.ErrCodeQuota, http.StatusPaymentRequired
+	case types.ErrCodeOverloaded:
+		code, statusCode = types.ErrCodeOverloaded, http.StatusServiceUnavailable
+	case types.ErrCodeUnavailable:
+		code, statusCode = types.ErrCodeUnavailable, http.StatusServiceUnavailable
+	case types.ErrCodeTimeout:
+		code, statusCode = types.ErrCodeTimeout, http.StatusGatewayTimeout
+	case types.ErrCodeAuth:
+		code, statusCode = types.ErrCodeAuth, http.StatusUnauthorized
+	case types.ErrCodeContextLength:
+		code, statusCode = types.ErrCodeContextLength, http.StatusRequestEntityTooLarge
+	case types.ErrCodeContentFilter:
+		code, statusCode = types.ErrCodeContentFilter, http.StatusBadRequest
+	case types.ErrCodeInvalidRequest:
+		code, statusCode = types.ErrCodeInvalidRequest, http.StatusBadRequest
+	}
+	if code == "" {
+		switch st.Code() {
+		case codes.ResourceExhausted:
+			code, statusCode = types.ErrCodeRateLimited, http.StatusTooManyRequests
+		case codes.Unavailable:
+			code, statusCode = types.ErrCodeOverloaded, http.StatusServiceUnavailable
+		case codes.DeadlineExceeded:
+			code, statusCode = types.ErrCodeTimeout, http.StatusGatewayTimeout
+		case codes.Unauthenticated, codes.PermissionDenied:
+			code, statusCode = types.ErrCodeAuth, http.StatusUnauthorized
+		case codes.InvalidArgument:
+			code, statusCode = types.ErrCodeInvalidRequest, http.StatusBadRequest
+		}
+	}
+	if code == "" && statusCode == 0 {
+		return err
+	}
+	return types.WrapProviderError(code, statusCode, 0, err)
 }

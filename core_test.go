@@ -564,8 +564,29 @@ func TestFailedModelCallStopsTheRound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if last := since[len(since)-1]; last.Stop == nil || last.Stop.Reason != StopError || last.Stop.Error != "boom" {
-		t.Fatalf("expected an error stop: %+v", last)
+	if last := since[len(since)-1]; last.Stop == nil || last.Stop.Reason != StopError || last.Stop.Code != types.ErrCodeProvider || last.Stop.Error != "boom" {
+		t.Fatalf("expected an error stop: %+v", last.Stop)
+	}
+}
+
+func TestDriveClassifiesRateLimitedModelStop(t *testing.T) {
+	rateLimited := ExecutorFunc{
+		CanFunc: func(e *Effect) bool { return e.CallModel != nil },
+		ExecFunc: func(context.Context, *State, *Effect) ([]*Event, error) {
+			return nil, types.WrapProviderError("", 429, 0, errors.New("http return status code 429: rate limit reached"))
+		},
+	}
+	local, err := NewLocal(testAgent, []Executor{rateLimited})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	since, err := local.Run(t.Context(), NewUserInput(InputQueue, "go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := since[len(since)-1]; last.Stop == nil || last.Stop.Reason != StopError || last.Stop.Code != types.ErrCodeRateLimited {
+		t.Fatalf("expected rate_limited stop, got %+v", last.Stop)
 	}
 }
 

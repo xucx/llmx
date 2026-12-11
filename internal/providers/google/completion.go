@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/xucx/llmx/internal/utils"
@@ -37,7 +39,7 @@ func (p *GoogleProvider) Completion(ctx context.Context, model string, messages 
 	if opts.StreamingFunc == nil && opts.StreamingAccFunc == nil {
 		rsp, err = p.client.Models.GenerateContent(ctx, model, contents, config)
 		if err != nil {
-			return nil, err
+			return nil, wrapGoogleError(err)
 		}
 	} else {
 		rsp = &genai.GenerateContentResponse{}
@@ -57,7 +59,7 @@ func (p *GoogleProvider) Completion(ctx context.Context, model string, messages 
 				if ctx.Err() != nil {
 					return canceled()
 				}
-				return nil, err
+				return nil, wrapGoogleError(err)
 			}
 
 			mergeChatStreamCompletion(rsp, chunck)
@@ -422,11 +424,17 @@ func fromChatCompletion(rsp *genai.GenerateContentResponse, delta bool) (*types.
 		return nil, fmt.Errorf("google completion is nil")
 	}
 	if len(rsp.Candidates) < 1 {
+		if rsp.PromptFeedback != nil && rsp.PromptFeedback.BlockReason != "" {
+			return nil, types.WithErrorCode(types.ErrCodeContentFilter, fmt.Errorf("google prompt blocked: %s", rsp.PromptFeedback.BlockReason))
+		}
 		return nil, fmt.Errorf("completion no candidates")
 	}
 
 	candidate := rsp.Candidates[0]
 	if candidate == nil || candidate.Content == nil {
+		if candidate != nil && isGoogleContentFilterReason(candidate.FinishReason) {
+			return nil, types.WithErrorCode(types.ErrCodeContentFilter, fmt.Errorf("google completion blocked: %s", candidate.FinishReason))
+		}
 		return nil, fmt.Errorf("completion candidate has no content")
 	}
 
@@ -501,7 +509,67 @@ func fromChatCompletion(rsp *genai.GenerateContentResponse, delta bool) (*types.
 		completion.Usage.ReasoningTokens = int64(rsp.UsageMetadata.ThoughtsTokenCount)
 	}
 
+	if !delta && len(message.Parts) == 0 && isGoogleContentFilterReason(candidate.FinishReason) {
+		return nil, types.WithErrorCode(types.ErrCodeContentFilter, fmt.Errorf("google completion blocked: %s", candidate.FinishReason))
+	}
+
 	return completion, nil
+}
+
+func wrapGoogleError(err error) error {
+	var apiErr genai.APIError
+	if !errors.As(err, &apiErr) {
+		var ptrErr *genai.APIError
+		if !errors.As(err, &ptrErr) || ptrErr == nil {
+			return err
+		}
+		apiErr = *ptrErr
+	}
+	statusCode := apiErr.Code
+	var code types.ErrorCode
+	switch strings.ToUpper(apiErr.Status) {
+	case "RESOURCE_EXHAUSTED":
+		if statusCode == 0 {
+			statusCode = http.StatusTooManyRequests
+		}
+	case "UNAVAILABLE":
+		if statusCode == 0 {
+			statusCode = http.StatusServiceUnavailable
+		}
+		code = types.ErrCodeOverloaded
+	case "DEADLINE_EXCEEDED":
+		if statusCode == 0 {
+			statusCode = http.StatusGatewayTimeout
+		}
+		code = types.ErrCodeTimeout
+	case "UNAUTHENTICATED":
+		if statusCode == 0 {
+			statusCode = http.StatusUnauthorized
+		}
+		code = types.ErrCodeAuth
+	case "PERMISSION_DENIED":
+		if statusCode == 0 {
+			statusCode = http.StatusForbidden
+		}
+	case "INVALID_ARGUMENT":
+		if statusCode == 0 {
+			statusCode = http.StatusBadRequest
+		}
+	}
+	return types.WrapProviderError(code, statusCode, 0, err)
+}
+
+func isGoogleContentFilterReason(reason genai.FinishReason) bool {
+	switch reason {
+	case genai.FinishReasonSafety,
+		genai.FinishReasonBlocklist,
+		genai.FinishReasonProhibitedContent,
+		genai.FinishReasonSPII,
+		genai.FinishReasonImageSafety:
+		return true
+	default:
+		return false
+	}
 }
 
 // decodeBase64 accepts standard base64 with or without padding.
