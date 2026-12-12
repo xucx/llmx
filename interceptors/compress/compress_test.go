@@ -225,6 +225,56 @@ func summarizeAll(t *testing.T, models *llmx.Models, options Options, history []
 	return interceptor.summarize(t.Context(), model, append(history, latestInput()), len(history))
 }
 
+func TestCompressionActivityBracketsSummary(t *testing.T) {
+	for _, name := range []string{"success", "failure", "cancel", "empty summary", "no history"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var activity []llmx.Activity
+			script := &modelScript{summarize: func(exchange) (*types.Completion, error) {
+				if len(activity) != 1 || activity[0].Status != "started" {
+					t.Fatalf("activity at summary call: %v", activity)
+				}
+				switch name {
+				case "failure":
+					return nil, errors.New("summary failed")
+				case "cancel":
+					cancel()
+					return nil, ctx.Err()
+				case "empty summary":
+					return text("", 0), nil
+				}
+				return text("short summary", 0), nil
+			}}
+			models := newTestModels(t, 1000, script)
+			history := answered(600)
+			if name == "no history" {
+				history = nil
+			}
+			input := llmx.NewInputEvent(llmx.NewUserInput(llmx.InputQueue, filler))
+			state := llmx.Fold(eventsOf(t, llmx.NewMemorySession(append(history, input)...)))
+			exec := llmx.ModelExecutor(models, llmx.WithInterceptors(New(models, Options{Ratio: 0.5})),
+				llmx.WithLiveSink(func(_ context.Context, frame *llmx.LiveFrame) {
+					if frame.Activity != nil {
+						activity = append(activity, *frame.Activity)
+					}
+				}))
+			effects := llmx.Plan(state, &llmx.Agent{Model: "fake"})
+			_, _ = exec.Exec(ctx, state, &effects[0])
+			if name == "no history" {
+				if len(activity) != 0 || len(script.summaries) != 0 {
+					t.Fatalf("unexpected activity %v or summary calls %d", activity, len(script.summaries))
+				}
+				return
+			}
+			if len(activity) != 2 || activity[0].ID == "" || activity[0].Type != "compacting" ||
+				activity[1] != (llmx.Activity{ID: activity[0].ID, Type: "compacting", Status: "ended"}) {
+				t.Fatalf("unpaired compression activity: %v", activity)
+			}
+		})
+	}
+}
+
 func TestCompressesOnceTheContextPassesTheRatio(t *testing.T) {
 	script := &modelScript{}
 	models := newTestModels(t, 1000, script)

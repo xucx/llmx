@@ -17,13 +17,28 @@ import (
 // arrive, and the Reply event replaces them.
 type Delta struct {
 	// ReplyID is the ID the Reply event will have.
-	ReplyID string
+	ReplyID string `json:"replyId"`
 	// Attempt identifies one execution of the model call: a reply redone
 	// after a failure streams again under another attempt.
-	Attempt   string
-	Text      string
-	Reasoning string
+	Attempt   string `json:"attempt"`
+	Text      string `json:"text,omitempty"`
+	Reasoning string `json:"reasoning,omitempty"`
 }
+
+// LiveFrame carries one transient update outside the session event log.
+type LiveFrame struct {
+	Delta    *Delta    `json:"delta,omitempty"`
+	Activity *Activity `json:"activity,omitempty"`
+}
+
+// Activity pairs the start and end of work by ID.
+type Activity struct {
+	ID     string `json:"id"`
+	Type   string `json:"type"`
+	Status string `json:"status"` // "started" or "ended"
+}
+
+type LiveSink func(context.Context, *LiveFrame)
 
 // DeltaSink receives streaming fragments.
 type DeltaSink func(context.Context, *Delta)
@@ -51,6 +66,8 @@ type ModelContext interface {
 	// Request returns a copy of the request; set it back to change it.
 	Request() ModelRequest
 	SetRequest(ModelRequest)
+	// StartActivity reports live work and returns an idempotent function to end it.
+	StartActivity(kind string) func()
 	// Append records events alongside the reply, ahead of it: a state patch
 	// an interceptor wants replayed next time, for instance.
 	Append(events ...*Event) error
@@ -81,16 +98,27 @@ type InterceptorFunc func(ModelHandler) ModelHandler
 func (f InterceptorFunc) InterceptModel(next ModelHandler) ModelHandler { return f(next) }
 
 type modelOptions struct {
-	stream       bool
-	sink         DeltaSink
+	sink         LiveSink
 	interceptors []Interceptor
 }
 
 type ModelOption func(*modelOptions)
 
-// WithDeltaSink streams fragments to sink.
+// WithLiveSink streams reply snapshots and activity updates to sink.
+func WithLiveSink(sink LiveSink) ModelOption {
+	return func(o *modelOptions) { o.sink = sink }
+}
+
+// WithDeltaSink streams only reply snapshots to sink.
 func WithDeltaSink(sink DeltaSink) ModelOption {
-	return func(o *modelOptions) { o.sink, o.stream = sink, sink != nil }
+	if sink == nil {
+		return WithLiveSink(nil)
+	}
+	return WithLiveSink(func(ctx context.Context, frame *LiveFrame) {
+		if frame.Delta != nil {
+			sink(ctx, frame.Delta)
+		}
+	})
 }
 
 // WithInterceptors wraps the model call.
@@ -129,18 +157,18 @@ func (x *modelExecutor) Exec(ctx context.Context, s *State, e *Effect) ([]*Event
 		Tools:          ToolSpecsToTypes(call.Tools),
 	}
 	attempt := uuid.NewString()
-	if x.options.stream {
+	if x.options.sink != nil {
 		// 累积回调：Delta 携带至今全文，接收方按自己已展示的长度取增量。
 		options.StreamingAccFunc = func(ctx context.Context, completion *types.Completion) error {
 			if completion == nil || completion.Message == nil {
 				return nil
 			}
-			x.options.sink(ctx, &Delta{
+			x.options.sink(ctx, &LiveFrame{Delta: &Delta{
 				ReplyID:   e.ID,
 				Attempt:   attempt,
 				Text:      completion.Message.Text(),
 				Reasoning: completion.Message.Reasoning(),
-			})
+			}})
 			return nil
 		}
 	}
@@ -150,6 +178,7 @@ func (x *modelExecutor) Exec(ctx context.Context, s *State, e *Effect) ([]*Event
 	}
 	mctx := &modelContext{
 		Context: ctx,
+		sink:    x.options.sink,
 		state:   s,
 		request: ModelRequest{Model: call.Model, Messages: messages, Options: options},
 	}
@@ -217,6 +246,7 @@ func (x *modelExecutor) call(ctx ModelContext) (*types.Completion, error) {
 type modelContext struct {
 	context.Context
 	state *State
+	sink  LiveSink
 
 	mu       sync.Mutex
 	request  ModelRequest
@@ -225,6 +255,18 @@ type modelContext struct {
 
 func (c *modelContext) Events() []*Event         { return c.state.Events }
 func (c *modelContext) State() map[string]string { return c.state.KV }
+
+func (c *modelContext) StartActivity(kind string) func() {
+	if c.sink == nil {
+		return func() {}
+	}
+	id := uuid.NewString()
+	send := func(status string) {
+		c.sink(c, &LiveFrame{Activity: &Activity{ID: id, Type: kind, Status: status}})
+	}
+	send("started")
+	return sync.OnceFunc(func() { send("ended") })
+}
 
 func (c *modelContext) Request() ModelRequest {
 	c.mu.Lock()

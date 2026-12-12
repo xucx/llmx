@@ -198,6 +198,7 @@ func (i *interceptor) compact(ctx llmx.ModelContext) bool {
 		logx.Warnw("compress fail", "error", err)
 		return false
 	}
+	defer ctx.StartActivity("compacting")()
 	bridge, err := i.summarize(ctx, model, request.Messages, end)
 	if err != nil {
 		logx.Warnw("compress fail", "error", err)
