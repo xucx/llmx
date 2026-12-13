@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/openai/openai-go/v3"
@@ -29,7 +30,7 @@ type CompletionReq struct {
 	MaxCompletionTokens *int64                      `json:"max_completion_tokens,omitempty"`
 	Stop                []string                    `json:"stop,omitempty"`
 	ReasoningEffort     *ReasoningEffort            `json:"reasoning_effort,omitempty"`
-	ExtraBody           map[string]any              `json:"-"`
+	ExtraBody           map[string]json.RawMessage  `json:"-"`
 }
 
 func (c *CompletionReq) MarshalJSON() ([]byte, error) {
@@ -39,17 +40,15 @@ func (c *CompletionReq) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 
-	if c.ExtraBody == nil {
+	if len(c.ExtraBody) == 0 {
 		return b, nil
 	}
 
-	m := map[string]any{}
+	m := map[string]json.RawMessage{}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
-	for k, v := range c.ExtraBody {
-		m[k] = v
-	}
+	maps.Copy(m, c.ExtraBody)
 
 	return json.Marshal(m)
 }
@@ -57,11 +56,6 @@ func (c *CompletionReq) MarshalJSON() ([]byte, error) {
 type CompletionReqStreamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
-type CompletionReqExtra struct {
-	Thinking           any `json:"thinking,omitempty"`
-	ChatTemplateKwargs any `json:"chat_template_kwargs,omitempty"`
-}
-
 type CompletionRsp struct {
 	ID                string              `json:"id,omitempty"`
 	Object            string              `json:"object,omitempty"`
@@ -228,7 +222,15 @@ func (p *OpenaiProvider) toCompletion(model string, messages []*types.Message, o
 	if opts.ReasoningLevel != nil {
 		level := *opts.ReasoningLevel
 
-		if isOpenai {
+		if p.thinkLevels != nil {
+			if level < 0 || level >= len(p.thinkLevels) {
+				return nil, fmt.Errorf("%w: reasoning level %d is outside 0–10", types.ErrUnsupported, level)
+			}
+			req.ExtraBody = p.thinkLevels[level]
+			if req.ExtraBody == nil {
+				return nil, fmt.Errorf("%w: this connection has no level 0 to disable thinking", types.ErrUnsupported)
+			}
+		} else if isOpenai {
 			var effort ReasoningEffort
 			switch {
 			case level <= 0:
@@ -245,16 +247,6 @@ func (p *OpenaiProvider) toCompletion(model string, messages []*types.Message, o
 				effort = ReasoningEffortXhigh
 			}
 			req.ReasoningEffort = &effort
-		} else {
-			if level <= 0 {
-				if p.options.ThinkArgs != nil && p.options.ThinkArgs.Disable != nil {
-					req.ExtraBody = p.options.ThinkArgs.Disable
-				}
-			} else {
-				if p.options.ThinkArgs != nil && p.options.ThinkArgs.Enable != nil {
-					req.ExtraBody = p.options.ThinkArgs.Enable
-				}
-			}
 		}
 	}
 

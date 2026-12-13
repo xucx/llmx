@@ -19,13 +19,18 @@ var (
 
 type OpenaiProvider struct {
 	types.ProviderNop
-	options    *types.ProviderOptions
-	httpConfig *httpx.Config
-	client     openai.Client
+	options     *types.ProviderOptions
+	thinkLevels *thinkLevels
+	httpConfig  *httpx.Config
+	client      openai.Client
 }
 
 func NewOpenaiProvider(opts ...types.ProviderOption) (types.Provider, error) {
 	options := types.ApplyProviderOptions(nil, opts...)
+	levels, err := compileThinkLevels(options.ThinkArgs)
+	if err != nil {
+		return nil, err
+	}
 	openaiOpts := []option.RequestOption{
 		option.WithAPIKey(options.Sk),
 	}
@@ -45,9 +50,10 @@ func NewOpenaiProvider(opts ...types.ProviderOption) (types.Provider, error) {
 	client := openai.NewClient(openaiOpts...)
 
 	return &OpenaiProvider{
-		options:    options,
-		httpConfig: newHTTPConfig(options),
-		client:     client,
+		options:     options,
+		thinkLevels: levels,
+		httpConfig:  newHTTPConfig(options),
+		client:      client,
 	}, nil
 }
 

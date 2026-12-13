@@ -27,8 +27,14 @@ type ProviderOptions struct {
 }
 
 type ProviderThinkArgs struct {
-	Enable  map[string]any `yaml:"enable"`
-	Disable map[string]any `yaml:"disable"`
+	Levels []ProviderThinkLevel `json:"levels" yaml:"levels"`
+}
+
+// ProviderThinkLevel starts a range of reasoning levels. Zero is a separate off
+// setting. From is required so an omitted value cannot become an off setting.
+type ProviderThinkLevel struct {
+	From   *int           `json:"from" yaml:"from"`
+	Params map[string]any `json:"params" yaml:"params"`
 }
 
 type ProviderEmbeddingArgs struct {
@@ -126,10 +132,15 @@ func cloneProviderThinkArgs(args *ProviderThinkArgs) *ProviderThinkArgs {
 	if args == nil {
 		return nil
 	}
-	return &ProviderThinkArgs{
-		Enable:  maps.Clone(args.Enable),
-		Disable: maps.Clone(args.Disable),
+	levels := make([]ProviderThinkLevel, len(args.Levels))
+	for i, level := range args.Levels {
+		if level.From != nil {
+			from := *level.From
+			levels[i].From = &from
+		}
+		levels[i].Params = maps.Clone(level.Params)
 	}
+	return &ProviderThinkArgs{Levels: levels}
 }
 
 var _ Provider = (*ProviderNop)(nil)
