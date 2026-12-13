@@ -37,6 +37,38 @@ type ProviderThinkLevel struct {
 	Params map[string]any `json:"params" yaml:"params"`
 }
 
+// Validate checks the OpenAI connection's level ranges and additional body fields.
+// A nil mapping uses the provider default.
+func (args *ProviderThinkArgs) Validate() error {
+	if args == nil {
+		return nil
+	}
+	previous := -1
+	hasPositiveRange := false
+	for i, rule := range args.Levels {
+		if rule.From == nil || *rule.From <= previous || *rule.From > 10 {
+			return fmt.Errorf("think_args.levels[%d].from must be an integer from 0 to 10 in strictly increasing order", i)
+		}
+		if rule.Params == nil {
+			return fmt.Errorf("think_args.levels[%d].params must be an object", i)
+		}
+		for key := range rule.Params {
+			switch key {
+			case "model", "messages", "stream", "stream_options", "tools", "temperature", "top_p", "max_tokens", "max_completion_tokens", "stop":
+				return fmt.Errorf("think_args.levels[%d].params cannot override completion field %q", i, key)
+			}
+		}
+		previous = *rule.From
+		if previous == 1 {
+			hasPositiveRange = true
+		}
+	}
+	if !hasPositiveRange {
+		return fmt.Errorf("think_args.levels requires a positive range starting at 1")
+	}
+	return nil
+}
+
 type ProviderEmbeddingArgs struct {
 	DisableDim bool `yaml:"disableDim"`
 }
