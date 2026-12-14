@@ -21,6 +21,11 @@ type ToolContext interface {
 	State() map[string]string
 	// Events is the conversation so far.
 	Events() []*Event
+	// RunOnce claims this call once per session. Call it after any confirmation
+	// and validation, immediately before a side effect. Proceed only on nil.
+	// Drive commits a ToolRunOnce synchronously. A repeat fails even if the
+	// previous attempt stopped before the side effect or lost its result.
+	RunOnce() error
 }
 
 // ToolInvoker answers a tool call. It returns a plain value, an *Output, an
@@ -247,6 +252,14 @@ func (c *toolContext) Call() ToolCall           { return c.call }
 func (c *toolContext) Answer() *ToolAnswer      { return c.answer }
 func (c *toolContext) State() map[string]string { return c.state.KV }
 func (c *toolContext) Events() []*Event         { return c.state.Events }
+
+func (c *toolContext) RunOnce() error {
+	run, _ := c.Value(toolRunKey{}).(*toolRun)
+	if run == nil || run.callID != c.call.ID {
+		return fmt.Errorf("tool RunOnce requires a session from Drive")
+	}
+	return run.claim(c.Context)
+}
 
 // HumanExecutor answers the questions tools ask. answer is called with the
 // call and its question and returns the answer; it may block on a human.

@@ -27,15 +27,16 @@ type Event struct {
 	// At is the append time in unix milliseconds, assigned by Session.Append.
 	At int64 `json:"at,omitempty"`
 
-	Input      *Input      `json:"input,omitempty"`
-	Reply      *Reply      `json:"reply,omitempty"`
-	ToolResult *ToolResult `json:"toolResult,omitempty"`
-	ToolAsk    *ToolAsk    `json:"toolAsk,omitempty"`
-	ToolAnswer *ToolAnswer `json:"toolAnswer,omitempty"`
-	Patch      *Patch      `json:"patch,omitempty"`
-	Usage      *Usage      `json:"usage,omitempty"`
-	Stop       *Stop       `json:"stop,omitempty"`
-	Compact    *Compact    `json:"compact,omitempty"`
+	Input       *Input       `json:"input,omitempty"`
+	Reply       *Reply       `json:"reply,omitempty"`
+	ToolResult  *ToolResult  `json:"toolResult,omitempty"`
+	ToolAsk     *ToolAsk     `json:"toolAsk,omitempty"`
+	ToolAnswer  *ToolAnswer  `json:"toolAnswer,omitempty"`
+	ToolRunOnce *ToolRunOnce `json:"toolRunOnce,omitempty"`
+	Patch       *Patch       `json:"patch,omitempty"`
+	Usage       *Usage       `json:"usage,omitempty"`
+	Stop        *Stop        `json:"stop,omitempty"`
+	Compact     *Compact     `json:"compact,omitempty"`
 }
 
 // InputMode tells when an input joins the conversation.
@@ -164,6 +165,12 @@ type ToolAnswer struct {
 	Result map[string]any `json:"result,omitempty"`
 }
 
+// ToolRunOnce records that a tool claimed the right to start a side effect.
+// The call stays pending until a ToolResult arrives.
+type ToolRunOnce struct {
+	CallID string `json:"callId"`
+}
+
 // Patch changes the key-value state; Reset replaces it instead of merging.
 type Patch struct {
 	KV    map[string]string `json:"kv,omitempty"`
@@ -235,12 +242,13 @@ type Snapshot struct {
 
 // ---- deterministic IDs ----
 
-func ReplyID(baseSeq int64) string      { return "reply:" + strconv.FormatInt(baseSeq, 10) }
-func UsageID(baseSeq int64) string      { return "usage:" + strconv.FormatInt(baseSeq, 10) }
-func CompactID(baseSeq int64) string    { return "compact:" + strconv.FormatInt(baseSeq, 10) }
-func ToolResultID(callID string) string { return "tool:" + callID }
-func ToolAskID(callID string) string    { return "ask:" + callID }
-func ToolAnswerID(callID string) string { return "answer:" + callID }
+func ReplyID(baseSeq int64) string       { return "reply:" + strconv.FormatInt(baseSeq, 10) }
+func UsageID(baseSeq int64) string       { return "usage:" + strconv.FormatInt(baseSeq, 10) }
+func CompactID(baseSeq int64) string     { return "compact:" + strconv.FormatInt(baseSeq, 10) }
+func ToolResultID(callID string) string  { return "tool:" + callID }
+func ToolAskID(callID string) string     { return "ask:" + callID }
+func ToolAnswerID(callID string) string  { return "answer:" + callID }
+func ToolRunOnceID(callID string) string { return "toolrunonce:" + callID }
 
 // ---- constructors ----
 
@@ -268,6 +276,10 @@ func NewToolAskEvent(ask *ToolAsk) *Event {
 
 func NewToolAnswerEvent(answer *ToolAnswer) *Event {
 	return &Event{ID: ToolAnswerID(answer.CallID), ToolAnswer: answer.Clone()}
+}
+
+func NewToolRunOnceEvent(run *ToolRunOnce) *Event {
+	return &Event{ID: ToolRunOnceID(run.CallID), ToolRunOnce: run.Clone()}
 }
 
 func NewPatchEvent(kv map[string]string, reset bool) *Event {
@@ -327,8 +339,8 @@ func (e *Event) Validate() error {
 	fields := 0
 	for _, present := range []bool{
 		e.Input != nil, e.Reply != nil, e.ToolResult != nil, e.ToolAsk != nil,
-		e.ToolAnswer != nil, e.Patch != nil, e.Usage != nil, e.Stop != nil,
-		e.Compact != nil,
+		e.ToolAnswer != nil, e.ToolRunOnce != nil, e.Patch != nil, e.Usage != nil,
+		e.Stop != nil, e.Compact != nil,
 	} {
 		if present {
 			fields++
@@ -360,6 +372,13 @@ func (e *Event) Validate() error {
 	case e.ToolAnswer != nil:
 		if e.ToolAnswer.CallID == "" {
 			return fmt.Errorf("event %q tool answer call id is empty", e.ID)
+		}
+	case e.ToolRunOnce != nil:
+		if e.ToolRunOnce.CallID == "" {
+			return fmt.Errorf("event %q tool run once call id is empty", e.ID)
+		}
+		if e.ID != ToolRunOnceID(e.ToolRunOnce.CallID) {
+			return fmt.Errorf("event %q does not match tool run once call id %q", e.ID, e.ToolRunOnce.CallID)
 		}
 	case e.Patch != nil:
 		for key := range e.Patch.KV {
@@ -506,6 +525,7 @@ func (e *Event) Clone() *Event {
 	clone.ToolResult = e.ToolResult.Clone()
 	clone.ToolAsk = e.ToolAsk.Clone()
 	clone.ToolAnswer = e.ToolAnswer.Clone()
+	clone.ToolRunOnce = e.ToolRunOnce.Clone()
 	if e.Patch != nil {
 		clone.Patch = &Patch{KV: maps.Clone(e.Patch.KV), Reset: e.Patch.Reset}
 	}
@@ -631,6 +651,13 @@ func (a *ToolAnswer) Clone() *ToolAnswer {
 		return nil
 	}
 	return &ToolAnswer{CallID: a.CallID, Result: cloneAnyMap(a.Result)}
+}
+
+func (r *ToolRunOnce) Clone() *ToolRunOnce {
+	if r == nil {
+		return nil
+	}
+	return &ToolRunOnce{CallID: r.CallID}
 }
 
 func cloneAnyMap(source map[string]any) map[string]any {

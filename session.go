@@ -26,7 +26,8 @@ type Session interface {
 	// negative expectSeq skips the seq check; otherwise the batch is rejected
 	// with ErrConflict unless the session currently ends at expectSeq. A
 	// batch holding an ID already in the session is rejected as a whole with
-	// ErrConflict.
+	// ErrConflict. IDs must remain unique even for events omitted by Load
+	// after compaction: RunOnce relies on this for replay protection.
 	Append(ctx context.Context, expectSeq int64, events ...*Event) error
 	// Tail returns a channel that is closed once an event is appended after
 	// this call, so a driver can wait for new events.

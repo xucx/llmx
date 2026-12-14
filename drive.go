@@ -25,6 +25,11 @@ type DriveOptions struct {
 // one session at once: outcomes have deterministic IDs, so the session keeps
 // one copy whoever appends first.
 //
+// For tools using RunOnce, drivers sharing a session pointer also defer to
+// the live claimant's outcome. Across processes or session handles the host
+// must coordinate ownership (e.g. with a lease) before recovering a call:
+// a persisted claim alone cannot distinguish a live driver from a lost one.
+//
 // While effects run, Drive watches the session: an interrupt input appended
 // meanwhile cancels them.
 func Drive(ctx context.Context, sess Session, agent *Agent, opts DriveOptions, execs ...Executor) ([]Effect, error) {
@@ -72,7 +77,22 @@ func Drive(ctx context.Context, sess Session, agent *Agent, opts DriveOptions, e
 			wg.Add(1)
 			go func(effect Effect) {
 				defer wg.Done()
-				outcome := perform(runCtx, state, &effect, pick(execs, &effect), opts.OnError)
+				effectCtx := runCtx
+				var run *toolRun
+				if effect.CallTool != nil {
+					run = &toolRun{session: sess, callID: effect.CallTool.Call.ID}
+					defer run.finish()
+					effectCtx = context.WithValue(runCtx, toolRunKey{}, run)
+				}
+				outcome := perform(effectCtx, state, &effect, pick(execs, &effect), opts.OnError)
+				if run != nil && run.wait != nil {
+					// Let the claimant publish its result, then reload and replan.
+					select {
+					case <-run.wait:
+					case <-runCtx.Done():
+					}
+					return
+				}
 				if len(outcome) == 0 {
 					return
 				}

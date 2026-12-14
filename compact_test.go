@@ -165,6 +165,7 @@ func TestFoldFromACompactEqualsFoldingEverything(t *testing.T) {
 	// right behind the previous compression.
 	c.add(NewToolAskEvent(&ToolAsk{CallID: "c", Args: map[string]any{"confirm": true}}))
 	c.add(NewToolAnswerEvent(&ToolAnswer{CallID: "c", Result: map[string]any{"ok": true}}))
+	c.add(NewToolRunOnceEvent(&ToolRunOnce{CallID: "c"}))
 	c.add(result("c", "rc"))
 	c.model(true, nil, &Reply{Text: "answer three"})
 
