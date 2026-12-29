@@ -41,6 +41,9 @@ type EffectCallTool struct {
 	Answer *ToolAnswer
 	// Since is the append time of the reply that made the call.
 	Since int64
+	// ClaimedAt is when a driver claimed the call to run it once, zero while
+	// none has (see PendingCall).
+	ClaimedAt int64
 	// State is the key-value state at planning time, so an executor can
 	// decide from the effect alone whether the call is routed to it (a
 	// device executor checks the target device, say).
@@ -100,11 +103,12 @@ func plan(s *State, a *Agent) []Effect {
 			effects = append(effects, Effect{
 				ID: ToolResultID(pending.Call.ID),
 				CallTool: &EffectCallTool{
-					Call:   pending.Call,
-					Ask:    pending.Ask,
-					Answer: pending.Answer,
-					Since:  pending.Since,
-					State:  maps.Clone(s.KV),
+					Call:      pending.Call,
+					Ask:       pending.Ask,
+					Answer:    pending.Answer,
+					Since:     pending.Since,
+					ClaimedAt: pending.ClaimedAt,
+					State:     maps.Clone(s.KV),
 				},
 			})
 		}

@@ -39,6 +39,11 @@ func TestToolRunOnceEvent(t *testing.T) {
 
 	events := numbered(input("q", InputQueue, "write"), reply(1, "", call("a", "save")), &restored)
 	before, after := Fold(events[:2]), Fold(events)
+	// Only the record of the claim differs.
+	if after.Pending[0].ClaimedAt == 0 {
+		t.Fatal("claim not recorded")
+	}
+	after.Pending[0].ClaimedAt = 0
 	if after.Seq != 3 || len(after.Events) != 3 || len(after.Pending) != 1 ||
 		!reflect.DeepEqual(before.Pending, after.Pending) || !reflect.DeepEqual(before.KV, after.KV) ||
 		!reflect.DeepEqual(BuildMessages(before), BuildMessages(after)) {

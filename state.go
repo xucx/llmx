@@ -18,6 +18,10 @@ type PendingCall struct {
 	// and the tool has not run again yet.
 	Ask    *ToolAsk
 	Answer *ToolAnswer
+	// ClaimedAt is the append time of the ToolRunOnce that claimed the call,
+	// zero while nobody has. A claimed call may have taken effect even when
+	// no result ever arrives, so "not executed" would be wrong for it.
+	ClaimedAt int64
 }
 
 // State is the view Fold derives from the events of a Session. It is never
@@ -188,6 +192,10 @@ func (s *State) apply(event *Event) {
 				s.Pending = append(s.Pending[:index:index], s.Pending[index+1:]...)
 				break
 			}
+		}
+	case event.ToolRunOnce != nil:
+		if pending := s.pending(event.ToolRunOnce.CallID); pending != nil && pending.ClaimedAt == 0 {
+			pending.ClaimedAt = max(event.At, 1) // claimed, even in a log without times
 		}
 	case event.ToolAsk != nil:
 		if pending := s.pending(event.ToolAsk.CallID); pending != nil && pending.Answer == nil {

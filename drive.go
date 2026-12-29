@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"slices"
+	"time"
 )
 
 // DriveOptions tunes Drive.
@@ -19,20 +20,23 @@ type DriveOptions struct {
 }
 
 // Drive moves a conversation forward: it loads the session, folds the state,
-// plans the effects, performs those the executors can, appends their
-// outcomes and starts over. When nothing can be performed here it waits for
-// new events or for the next background call to be due, or returns when
-// ExitWhenIdle is set. Several drivers may drive
-// one session at once: outcomes have deterministic IDs, so the session keeps
-// one copy whoever appends first.
+// plans the effects, starts those the executors can perform and starts over
+// whenever one of them finishes or the session changes, without waiting for
+// the others: an approved call runs while a slow one of the same reply is
+// still going. An effect never runs twice at once, and at most one model call
+// is in flight. When nothing can be performed here it waits for new events or
+// for the next background call to be due, or returns when ExitWhenIdle is
+// set. It returns only after the effects it started have finished. Several
+// drivers may drive one session at once: outcomes have deterministic IDs, so
+// the session keeps one copy whoever appends first.
 //
 // For tools using RunOnce, drivers sharing a session pointer also defer to
 // the live claimant's outcome. Across processes or session handles the host
 // must coordinate ownership (e.g. with a lease) before recovering a call:
 // a persisted claim alone cannot distinguish a live driver from a lost one.
 //
-// While effects run, Drive watches the session: an interrupt input appended
-// meanwhile cancels them.
+// An interrupt input appended while effects run cancels them, and what comes
+// next is planned once all of them have returned.
 func Drive(ctx context.Context, sess Session, agent *Agent, opts DriveOptions, execs ...Executor) ([]Effect, error) {
 	if err := agent.Validate(); err != nil {
 		return nil, err
@@ -40,76 +44,170 @@ func Drive(ctx context.Context, sess Session, agent *Agent, opts DriveOptions, e
 	if sess == nil {
 		return nil, fmt.Errorf("session is nil")
 	}
+	d := &driver{ctx: ctx, sess: sess, opts: opts, running: map[string]bool{}, done: make(chan string)}
+	defer d.stop(nil)
+	seen := int64(0) // the seq the running effects were last checked against
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		tail := sess.Tail(ctx)
+		tailCtx, stopTail := context.WithCancel(ctx)
+		tail := sess.Tail(tailCtx)
 		events, seq, err := sess.Load(ctx)
 		if err != nil {
-			return nil, err
+			if len(d.running) == 0 {
+				stopTail()
+				return nil, err
+			}
+			// What runs may still succeed: load again at the next change
+			// instead of spinning on a failure.
+			d.wait(tail, nil)
+			stopTail()
+			continue
 		}
 		state := Fold(events)
 		state.Seq = seq
-		effects := Plan(state, agent)
-
-		var mine []Effect
-		for _, effect := range effects {
-			if pick(execs, &effect) != nil {
-				mine = append(mine, effect)
-			}
-		}
-		if len(mine) == 0 {
-			if opts.ExitWhenIdle {
-				return effects, nil
-			}
-			due, stopTimer := nextDue(effects)
-			select {
-			case <-ctx.Done():
-				stopTimer()
-				return effects, ctx.Err()
-			case <-tail:
-			case <-due:
-			}
-			stopTimer()
+		if len(d.running) > 0 && interruptedSince(state, seen) {
+			stopTail()
+			d.stop(ErrToolInterrupted)
 			continue
 		}
-
-		runCtx, cancel := context.WithCancelCause(ctx)
-		stopWatch := watchInterrupt(runCtx, sess, seq, cancel)
-		var wg sync.WaitGroup
-		for _, effect := range mine {
-			wg.Add(1)
-			go func(effect Effect) {
-				defer wg.Done()
-				effectCtx := runCtx
-				var run *toolRun
-				if effect.CallTool != nil {
-					run = &toolRun{session: sess, callID: effect.CallTool.Call.ID}
-					defer run.finish()
-					effectCtx = context.WithValue(runCtx, toolRunKey{}, run)
-				}
-				outcome := perform(effectCtx, state, &effect, pick(execs, &effect), opts.OnError)
-				if run != nil && run.wait != nil {
-					// Let the claimant publish its result, then reload and replan.
-					select {
-					case <-run.wait:
-					case <-runCtx.Done():
-					}
-					return
-				}
-				if len(outcome) == 0 {
-					return
-				}
-				if err := sess.Append(ctx, -1, outcome...); err != nil && !errors.Is(err, ErrConflict) && opts.OnError != nil {
-					opts.OnError(&effect, err)
-				}
-			}(effect)
+		seen = seq
+		effects := Plan(state, agent)
+		for _, effect := range effects {
+			if exec := pick(execs, &effect); exec != nil {
+				d.start(state, effect, exec)
+			}
 		}
-		wg.Wait()
-		cancel(nil)
-		stopWatch()
+		if len(d.running) == 0 && opts.ExitWhenIdle {
+			stopTail()
+			return effects, nil
+		}
+		due, stopTimer := nextDue(effects)
+		idle := len(d.running) == 0
+		d.wait(tail, due)
+		stopTimer()
+		stopTail()
+		if idle && ctx.Err() != nil {
+			return effects, ctx.Err()
+		}
 	}
+}
+
+// interruptedSince reports whether an interrupt input arrived after seq.
+func interruptedSince(s *State, seq int64) bool {
+	for _, event := range slices.Backward(s.Events) {
+		if event.Seq > seq && event.Input != nil && event.Input.Mode == InputInterrupt {
+			return true
+		}
+	}
+	return false
+}
+
+// driver holds the effects one Drive has in flight. Only the goroutine of
+// Drive uses it; the effects report on done.
+type driver struct {
+	ctx     context.Context
+	sess    Session
+	opts    DriveOptions
+	running map[string]bool // key of each effect in flight -> is a model call
+	done    chan string
+
+	// runCtx is what the effects run with, until an interrupt cancels it.
+	runCtx context.Context
+	cancel context.CancelCauseFunc
+}
+
+// start performs the effect unless it is in flight already. A model call is
+// named after the seq it answers, so an event appended meanwhile would plan
+// it under another name: one at a time.
+func (d *driver) start(state *State, effect Effect, exec Executor) {
+	key := effect.ID
+	if effect.CallTool != nil && effect.CallTool.Answer != nil {
+		// The answer may come from elsewhere while a HumanExecutor here is
+		// still asking for it.
+		key += ":answered"
+	}
+	if _, running := d.running[key]; running {
+		return
+	}
+	if effect.CallModel != nil {
+		for _, model := range d.running {
+			if model {
+				return
+			}
+		}
+	}
+	if d.runCtx == nil {
+		d.runCtx, d.cancel = context.WithCancelCause(d.ctx)
+	}
+	d.running[key] = effect.CallModel != nil
+	runCtx, stop := context.WithCancel(d.runCtx)
+	go func() {
+		defer func() { d.done <- key }()
+		defer stop()
+		d.run(runCtx, state, &effect, exec)
+	}()
+}
+
+// run performs one effect and appends its outcome.
+func (d *driver) run(ctx context.Context, state *State, effect *Effect, exec Executor) {
+	effectCtx := ctx
+	var run *toolRun
+	if effect.CallTool != nil {
+		run = &toolRun{session: d.sess, callID: effect.CallTool.Call.ID}
+		defer run.finish()
+		effectCtx = context.WithValue(ctx, toolRunKey{}, run)
+	}
+	outcome := perform(effectCtx, state, effect, exec, d.opts.OnError)
+	if run != nil && run.wait != nil {
+		// Let the claimant publish its result, then reload and replan.
+		select {
+		case <-run.wait:
+		case <-ctx.Done():
+		}
+		return
+	}
+	if len(outcome) == 0 {
+		return
+	}
+	// The outcome of a canceled effect is recorded all the same.
+	if err := d.sess.Append(d.ctx, -1, outcome...); err != nil && !errors.Is(err, ErrConflict) && d.opts.OnError != nil {
+		d.opts.OnError(effect, err)
+	}
+}
+
+// wait blocks until an effect finished, the session changed, a background
+// call is due or the context is done.
+func (d *driver) wait(tail <-chan struct{}, due <-chan time.Time) {
+	select {
+	case <-d.ctx.Done():
+	case <-tail:
+	case <-due:
+	case key := <-d.done:
+		delete(d.running, key)
+	}
+	// Whatever finished by now is covered by the same reload.
+	for {
+		select {
+		case key := <-d.done:
+			delete(d.running, key)
+		default:
+			return
+		}
+	}
+}
+
+// stop cancels the effects in flight and waits for them to return.
+func (d *driver) stop(cause error) {
+	if d.cancel == nil {
+		return
+	}
+	d.cancel(cause)
+	for len(d.running) > 0 {
+		delete(d.running, <-d.done)
+	}
+	d.runCtx, d.cancel = nil, nil
 }
 
 func pick(execs []Executor, effect *Effect) Executor {
@@ -170,37 +268,4 @@ func perform(ctx context.Context, state *State, effect *Effect, exec Executor, o
 		}))
 	}
 	return events
-}
-
-// watchInterrupt cancels runCtx with ErrToolInterrupted once an interrupt
-// input appears in the session after seq. It returns a function that stops
-// watching.
-func watchInterrupt(runCtx context.Context, sess Session, seq int64, cancel context.CancelCauseFunc) func() {
-	done := make(chan struct{})
-	go func() {
-		for {
-			// Register before loading so interrupts appended before the watcher
-			// starts or between Load and waiting cannot be missed.
-			tail := sess.Tail(runCtx)
-			events, _, err := sess.Load(runCtx)
-			if err == nil {
-				for _, event := range events {
-					if event.Seq > seq && event.Input != nil && event.Input.Mode == InputInterrupt {
-						cancel(ErrToolInterrupted)
-						return
-					}
-				}
-			}
-			// Also wait after a failed Load, especially when runCtx is
-			// canceled, instead of spinning on repeated load failures.
-			select {
-			case <-done:
-				return
-			case <-runCtx.Done():
-				return
-			case <-tail:
-			}
-		}
-	}()
-	return func() { close(done) }
 }

@@ -137,6 +137,10 @@ type Reply struct {
 	// Agent.AnyResult. It is recorded here so a reply keeps the rule it was
 	// made under.
 	AnyResult bool `json:"anyResult,omitempty"`
+	// Tags say what the host did to bring this reply about, such as the name
+	// of the policy that answered instead of the model. They are kept for
+	// whoever reads the log; nothing here reads them.
+	Tags []string `json:"tags,omitempty"`
 }
 
 // ToolResult answers one tool call.
@@ -649,6 +653,7 @@ func (r *Reply) Clone() *Reply {
 	}
 	clone := *r
 	clone.ToolCalls = append([]ToolCall(nil), r.ToolCalls...)
+	clone.Tags = slices.Clone(r.Tags)
 	return &clone
 }
 
