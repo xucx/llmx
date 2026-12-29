@@ -18,6 +18,7 @@ type Effect struct {
 	CallModel *EffectCallModel
 	CallTool  *EffectCallTool
 	Emit      *EffectEmit
+	Await     *EffectAwait
 }
 
 // EffectCallModel asks a model for the next reply.
@@ -28,6 +29,8 @@ type EffectCallModel struct {
 	ReasonLevel int
 	Messages    []*types.Message
 	Tools       []ToolSpec
+	// AnyResult is copied to the reply (see Agent.AnyResult).
+	AnyResult bool
 }
 
 // EffectCallTool runs one tool call. Ask is set while the tool waits for an
@@ -64,7 +67,18 @@ var ErrToolInterrupted = errors.New(
 //  3. the model is called while the newest admitted event needs an answer
 //     and MaxTurn is not used up;
 //  4. otherwise nothing: the conversation is idle or waits for events.
+//
+// Every open background call adds an Await effect, whatever else happens. It
+// may stay unperformed for long, so use Running, not the number of effects,
+// to tell a busy conversation from an idle one.
 func Plan(s *State, a *Agent) []Effect {
+	if s == nil || a == nil {
+		return nil
+	}
+	return append(plan(s, a), s.awaits()...)
+}
+
+func plan(s *State, a *Agent) []Effect {
 	if s == nil || a == nil {
 		return nil
 	}
@@ -118,6 +132,7 @@ func Plan(s *State, a *Agent) []Effect {
 			ReasonLevel: level,
 			Messages:    BuildMessages(s),
 			Tools:       mergeTools(a.Tools, s.Tools),
+			AnyResult:   a.AnyResult,
 		}}}
 	}
 	return nil

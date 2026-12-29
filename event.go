@@ -33,6 +33,7 @@ type Event struct {
 	ToolAsk     *ToolAsk     `json:"toolAsk,omitempty"`
 	ToolAnswer  *ToolAnswer  `json:"toolAnswer,omitempty"`
 	ToolRunOnce *ToolRunOnce `json:"toolRunOnce,omitempty"`
+	ToolDone    *ToolDone    `json:"toolDone,omitempty"`
 	Patch       *Patch       `json:"patch,omitempty"`
 	Usage       *Usage       `json:"usage,omitempty"`
 	Stop        *Stop        `json:"stop,omitempty"`
@@ -132,6 +133,10 @@ type Reply struct {
 	// Partial marks a reply cut short by an interruption: its text is what
 	// arrived, and it never carries tool calls.
 	Partial bool `json:"partial,omitempty"`
+	// AnyResult folds the results of this reply by the rule of
+	// Agent.AnyResult. It is recorded here so a reply keeps the rule it was
+	// made under.
+	AnyResult bool `json:"anyResult,omitempty"`
 }
 
 // ToolResult answers one tool call.
@@ -145,6 +150,8 @@ type ToolResult struct {
 	Instruction map[string]string `json:"instruction,omitempty"`
 	// Final marks a result the model need not answer.
 	Final bool `json:"final,omitempty"`
+	// Background is set when the work goes on after this answer.
+	Background *Background `json:"background,omitempty"`
 	// Images are pictures the tool returned alongside Value (data URLs or
 	// https URLs). BuildMessages shows them to the model in a user message
 	// after the results of the same turn, since tool messages carry only text.
@@ -237,6 +244,7 @@ type Snapshot struct {
 	Model       string            `json:"model,omitempty"`
 	ReasonLevel *int              `json:"reasonLevel,omitempty"`
 	KV          map[string]string `json:"kv,omitempty"`
+	Background  []BackgroundCall  `json:"background,omitempty"`
 	Round       string            `json:"round,omitempty"`
 }
 
@@ -339,8 +347,8 @@ func (e *Event) Validate() error {
 	fields := 0
 	for _, present := range []bool{
 		e.Input != nil, e.Reply != nil, e.ToolResult != nil, e.ToolAsk != nil,
-		e.ToolAnswer != nil, e.ToolRunOnce != nil, e.Patch != nil, e.Usage != nil,
-		e.Stop != nil, e.Compact != nil,
+		e.ToolAnswer != nil, e.ToolRunOnce != nil, e.ToolDone != nil, e.Patch != nil,
+		e.Usage != nil, e.Stop != nil, e.Compact != nil,
 	} {
 		if present {
 			fields++
@@ -365,6 +373,14 @@ func (e *Event) Validate() error {
 		if e.ToolResult.CallID == "" {
 			return fmt.Errorf("event %q tool result call id is empty", e.ID)
 		}
+		if e.ToolResult.Background != nil {
+			if e.ToolResult.Error != "" {
+				return fmt.Errorf("event %q failed tool result goes on in the background", e.ID)
+			}
+			if err := e.ToolResult.Background.validate(); err != nil {
+				return fmt.Errorf("event %q: %w", e.ID, err)
+			}
+		}
 	case e.ToolAsk != nil:
 		if e.ToolAsk.CallID == "" {
 			return fmt.Errorf("event %q tool ask call id is empty", e.ID)
@@ -379,6 +395,13 @@ func (e *Event) Validate() error {
 		}
 		if e.ID != ToolRunOnceID(e.ToolRunOnce.CallID) {
 			return fmt.Errorf("event %q does not match tool run once call id %q", e.ID, e.ToolRunOnce.CallID)
+		}
+	case e.ToolDone != nil:
+		if e.ToolDone.CallID == "" {
+			return fmt.Errorf("event %q tool done call id is empty", e.ID)
+		}
+		if e.ID != ToolDoneID(e.ToolDone.CallID) {
+			return fmt.Errorf("event %q does not match tool done call id %q", e.ID, e.ToolDone.CallID)
 		}
 	case e.Patch != nil:
 		for key := range e.Patch.KV {
@@ -526,6 +549,7 @@ func (e *Event) Clone() *Event {
 	clone.ToolAsk = e.ToolAsk.Clone()
 	clone.ToolAnswer = e.ToolAnswer.Clone()
 	clone.ToolRunOnce = e.ToolRunOnce.Clone()
+	clone.ToolDone = e.ToolDone.Clone()
 	if e.Patch != nil {
 		clone.Patch = &Patch{KV: maps.Clone(e.Patch.KV), Reset: e.Patch.Reset}
 	}
@@ -556,6 +580,7 @@ func (c *Compact) Clone() *Compact {
 			state.ReasonLevel = &level
 		}
 		state.KV = maps.Clone(c.State.KV)
+		state.Background = slices.Clone(c.State.Background)
 		clone.State = &state
 	}
 	return clone
@@ -633,6 +658,7 @@ func (r *ToolResult) Clone() *ToolResult {
 	}
 	clone := *r
 	clone.Instruction = maps.Clone(r.Instruction)
+	clone.Background = r.Background.clone()
 	if r.Images != nil {
 		clone.Images = append([]string(nil), r.Images...)
 	}

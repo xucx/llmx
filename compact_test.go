@@ -25,6 +25,7 @@ func (c *conversation) add(events ...*Event) {
 	for _, event := range events {
 		event = event.Clone()
 		event.Seq = int64(len(c.events) + 1)
+		event.At = event.Seq * 1000
 		c.events = append(c.events, event)
 	}
 	whole := Fold(c.events)
@@ -51,7 +52,7 @@ func (c *conversation) state() *State {
 func (c *conversation) model(compact bool, arriving []*Event, answer *Reply) {
 	c.t.Helper()
 	state := c.state()
-	effects := Plan(state, testAgent)
+	effects := plan(state, testAgent)
 	if len(effects) != 1 || effects[0].CallModel == nil {
 		c.t.Fatalf("no model call planned: %v", ids(effects))
 	}
@@ -89,7 +90,7 @@ func (c *conversation) compact(state *State) *Event {
 // emit performs the bookkeeping effect the state plans (an interruption).
 func (c *conversation) emit() {
 	c.t.Helper()
-	effects := Plan(c.state(), testAgent)
+	effects := plan(c.state(), testAgent)
 	if len(effects) != 1 || effects[0].Emit == nil {
 		c.t.Fatalf("no emit planned: %v", ids(effects))
 	}

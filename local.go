@@ -37,7 +37,8 @@ func NewLocal(agent *Agent, execs []Executor, events ...*Event) (*Local, error) 
 		cancel:  cancel,
 		done:    make(chan struct{}),
 	}
-	execs = append(append([]Executor(nil), execs...), EmitExecutor())
+	// Background calls no executor closes end when their time is up.
+	execs = append(append([]Executor(nil), execs...), EmitExecutor(), TimerExecutor())
 	go func() {
 		defer close(l.done)
 		_, l.err = Drive(ctx, l.session, agent, DriveOptions{}, execs...)
@@ -89,7 +90,8 @@ func (l *Local) Interrupt(ctx context.Context, text string) (string, error) {
 	return l.Send(ctx, input)
 }
 
-// Run sends an input and waits until the conversation is idle again. It
+// Run sends an input and waits until the conversation is idle again, except
+// for background work. It
 // returns the events appended since the input, the input event included.
 func (l *Local) Run(ctx context.Context, input *Input) ([]*Event, error) {
 	if l.isClosed() {
@@ -117,7 +119,7 @@ func (l *Local) Run(ctx context.Context, input *Input) ([]*Event, error) {
 				break
 			}
 		}
-		if admitted && len(Plan(state, l.agent)) == 0 {
+		if admitted && !Running(state, l.agent) {
 			var since []*Event
 			for _, event := range events {
 				if event.Seq > seq {

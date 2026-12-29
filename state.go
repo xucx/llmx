@@ -49,9 +49,15 @@ type State struct {
 	ReasonLevel *int
 	// Pending are the tool calls of the newest reply without a result.
 	Pending []PendingCall
-	// Inputs are the input events not admitted yet, in order.
+	// Background are the answered calls whose work goes on, in order. They
+	// hold nothing up; an admitted interrupt drops them.
+	Background []BackgroundCall
+	// Inputs are the input events not admitted yet, in order. The outcome of
+	// a background call waits among them, and is admitted, as an event that
+	// holds both the ToolDone and the Input rendering it.
 	Inputs []*Event
-	// Turns counts the model calls since the newest admitted input.
+	// Turns counts the model calls since the newest admitted input. The
+	// outcome of a background call does not start the count over.
 	Turns int
 	// Stopped is set while a Stop closes the round: the model is not called
 	// again until a new input is admitted.
@@ -122,6 +128,7 @@ func (s *State) restore(event *Event) {
 	s.Model = snapshot.Model
 	s.ReasonLevel = snapshot.ReasonLevel
 	maps.Copy(s.KV, snapshot.KV)
+	s.Background = slices.Clone(snapshot.Background)
 	s.Round = snapshot.Round
 }
 
@@ -134,6 +141,7 @@ func (s *State) snapshot() *Snapshot {
 		Model:       s.Model,
 		ReasonLevel: s.ReasonLevel,
 		KV:          maps.Clone(s.KV),
+		Background:  slices.Clone(s.Background),
 		Round:       s.Round,
 	}
 	for _, input := range s.Inputs {
@@ -152,13 +160,9 @@ func (s *State) apply(event *Event) {
 	s.Events = append(s.Events, event)
 	switch {
 	case event.Input != nil:
-		s.Inputs = append(s.Inputs, event)
-		// The model is being asked (or about to be): an interjection or a
-		// queued input must not slip in before its reply lands, or the
-		// reply would read as an answer to the newcomer.
-		if event.Input.Mode != InputInterrupt && len(s.Pending) == 0 && s.NeedsAnswer() {
-			s.held[event.ID] = struct{}{}
-		}
+		s.receive(event)
+	case event.ToolDone != nil:
+		s.endBackground(event)
 	case event.Reply != nil:
 		clear(s.held)
 		s.Admitted = append(s.Admitted, event)
@@ -178,6 +182,7 @@ func (s *State) apply(event *Event) {
 		}
 		s.resolved[id] = struct{}{}
 		s.Admitted = append(s.Admitted, event)
+		s.startBackground(event)
 		for index, pending := range s.Pending {
 			if pending.Call.ID == id {
 				s.Pending = append(s.Pending[:index:index], s.Pending[index+1:]...)
@@ -204,6 +209,17 @@ func (s *State) apply(event *Event) {
 		s.compact(event.Compact)
 	}
 	s.admit()
+}
+
+// receive queues an input until admit lets it join.
+func (s *State) receive(event *Event) {
+	s.Inputs = append(s.Inputs, event)
+	// The model is being asked (or about to be): an interjection or a
+	// queued input must not slip in before its reply lands, or the
+	// reply would read as an answer to the newcomer.
+	if event.Input.Mode != InputInterrupt && len(s.Pending) == 0 && s.NeedsAnswer() {
+		s.held[event.ID] = struct{}{}
+	}
 }
 
 // compact applies a Compact met after the events it stands for: the model
@@ -246,7 +262,7 @@ func (s *State) patch(kv map[string]string, reset bool) {
 //
 //   - an input appended while the model was being asked waits for the reply;
 //   - an interrupt joins once nothing is active (Plan cancels what is first)
-//     and discards the inputs waiting before it;
+//     and discards the inputs waiting before it and all background work;
 //   - an interjection joins once no tool call is pending, ahead of queued
 //     inputs;
 //   - a queued input joins once the conversation is idle.
@@ -263,6 +279,7 @@ func (s *State) admit() {
 			}
 			event := s.Inputs[index]
 			s.Inputs = s.Inputs[index+1:]
+			s.dropBackground()
 			s.admitEvent(event)
 			continue
 		}
@@ -300,6 +317,11 @@ func (s *State) firstInput(mode InputMode) int {
 func (s *State) admitEvent(event *Event) {
 	input := event.Input
 	s.Admitted = append(s.Admitted, event)
+	// The outcome of a background call is not a new request: it goes on with
+	// the one at hand, within its bound, and does not reopen a stopped round.
+	if event.ToolDone != nil {
+		return
+	}
 	s.Turns = 0
 	s.Stopped = nil
 	if input.HasContent() {
@@ -330,7 +352,7 @@ func (s *State) FirstInput(mode InputMode) *Event {
 
 // NeedsAnswer reports whether the newest admitted event gives the model
 // something to answer: an input with content, or a tool result not marked
-// final. A Stop closes the round until the next input.
+// final (with Agent.AnyResult, one among the results of the reply). A Stop closes the round until the next input.
 func (s *State) NeedsAnswer() bool {
 	if s.Stopped != nil || len(s.Admitted) == 0 {
 		return false
@@ -340,7 +362,24 @@ func (s *State) NeedsAnswer() bool {
 	case last.Input != nil:
 		return last.Input.HasContent()
 	case last.ToolResult != nil:
-		return !last.ToolResult.Final
+		return !last.ToolResult.Final || s.anyResultOpen()
+	}
+	return false
+}
+
+// anyResultOpen reports whether the newest reply was made under
+// Agent.AnyResult and one of its results is not final.
+func (s *State) anyResultOpen() bool {
+	open := false
+	for _, event := range slices.Backward(s.Admitted) {
+		switch {
+		case event.ToolResult != nil:
+			open = open || !event.ToolResult.Final
+		case event.Reply != nil:
+			return open && event.Reply.AnyResult
+		default:
+			return false
+		}
 	}
 	return false
 }

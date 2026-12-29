@@ -21,7 +21,8 @@ type DriveOptions struct {
 // Drive moves a conversation forward: it loads the session, folds the state,
 // plans the effects, performs those the executors can, appends their
 // outcomes and starts over. When nothing can be performed here it waits for
-// new events, or returns when ExitWhenIdle is set. Several drivers may drive
+// new events or for the next background call to be due, or returns when
+// ExitWhenIdle is set. Several drivers may drive
 // one session at once: outcomes have deterministic IDs, so the session keeps
 // one copy whoever appends first.
 //
@@ -62,11 +63,15 @@ func Drive(ctx context.Context, sess Session, agent *Agent, opts DriveOptions, e
 			if opts.ExitWhenIdle {
 				return effects, nil
 			}
+			due, stopTimer := nextDue(effects)
 			select {
 			case <-ctx.Done():
+				stopTimer()
 				return effects, ctx.Err()
 			case <-tail:
+			case <-due:
 			}
+			stopTimer()
 			continue
 		}
 
@@ -154,6 +159,15 @@ func perform(ctx context.Context, state *State, effect *Effect, exec Executor, o
 			return events
 		}
 		return append(events, NewStopErrorEvent("stop:error:"+effect.ID, err))
+	case effect.Await != nil:
+		if ctx.Err() != nil {
+			return events
+		}
+		return append(events, NewToolDoneEvent(&ToolDone{
+			CallID: effect.Await.Call.ID,
+			Name:   effect.Await.Call.Name,
+			Error:  err.Error(),
+		}))
 	}
 	return events
 }

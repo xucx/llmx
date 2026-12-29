@@ -61,6 +61,9 @@ type Output struct {
 	Instruction map[string]string
 	// Final marks a result the model need not answer.
 	Final bool
+	// Background answers the call now and lets the work go on: the
+	// conversation continues and a ToolDone brings the outcome later.
+	Background *Background
 	// Patch records a key-value state change alongside the result.
 	Patch map[string]string
 	// Images are pictures returned alongside Value (data URLs or https URLs),
@@ -225,6 +228,12 @@ func ToolOutcome(call ToolCall, value any, err error, answered bool) ([]*Event, 
 		}
 		result.Instruction = output.Instruction
 		result.Final = output.Final
+		if output.Background != nil {
+			if err := output.Background.validate(); err != nil {
+				return nil, fmt.Errorf("tool %q: %w", call.Name, err)
+			}
+			result.Background = output.Background.clone()
+		}
 		result.Images = output.Images
 		if output.Value != nil {
 			if text, ok := output.Value.(string); ok {

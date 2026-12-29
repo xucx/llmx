@@ -203,6 +203,7 @@ func (x *modelExecutor) Exec(ctx context.Context, s *State, e *Effect) ([]*Event
 		Model:     call.Model,
 		Text:      completion.Message.Text(),
 		Reasoning: completion.Message.Reasoning(),
+		AnyResult: call.AnyResult,
 	}
 	for _, part := range completion.Message.ToolCalls() {
 		if part == nil {

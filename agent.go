@@ -21,6 +21,11 @@ type Agent struct {
 	// MaxTurn bounds the model calls one admitted input may trigger; zero
 	// means no bound.
 	MaxTurn int
+	// AnyResult has the model called again when any result of a reply is not
+	// final, instead of looking at the result that happened to arrive last.
+	// It applies to replies made from now on. Drivers of an older version
+	// ignore it, so set it only once every driver of a session knows it.
+	AnyResult bool
 	// Continue decides whether the model is called again once no tool call
 	// is pending. Nil means ReactContinue.
 	Continue func(*State) bool
