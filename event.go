@@ -145,8 +145,11 @@ type Reply struct {
 
 // ToolResult answers one tool call.
 type ToolResult struct {
-	CallID string `json:"callId"`
-	Name   string `json:"name,omitempty"`
+	// ExtraFields is opaque to the runtime. Use JSON objects and arrays
+	// (map[string]any and []any) for nested values.
+	ExtraFields map[string]any `json:"extraFields,omitempty"`
+	CallID      string         `json:"callId"`
+	Name        string         `json:"name,omitempty"`
 	// Value is shown to the model: a string as is, anything else as JSON.
 	Value string `json:"value,omitempty"`
 	Error string `json:"error,omitempty"`
@@ -663,6 +666,7 @@ func (r *ToolResult) Clone() *ToolResult {
 	}
 	clone := *r
 	clone.Instruction = maps.Clone(r.Instruction)
+	clone.ExtraFields = cloneAnyMap(r.ExtraFields)
 	clone.Background = r.Background.clone()
 	if r.Images != nil {
 		clone.Images = append([]string(nil), r.Images...)

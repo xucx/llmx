@@ -55,6 +55,9 @@ func Specs(tools ...*Tool) []ToolSpec {
 
 // Output is what a tool returns when a plain value is not enough.
 type Output struct {
+	// ExtraFields carries application-defined JSON fields to the host, including
+	// when a tool returns an error. BuildMessages never sends them to the model.
+	ExtraFields map[string]any
 	// Value is shown to the model: a string as is, anything else as JSON.
 	Value any
 	// Instruction adds tagged instructions to the result the model sees.
@@ -215,6 +218,9 @@ func ToolOutcome(call ToolCall, value any, err error, answered bool) ([]*Event, 
 		}
 	}
 	result := &ToolResult{CallID: call.ID, Name: call.Name}
+	if output, ok := value.(*Output); ok && output != nil {
+		result.ExtraFields = output.ExtraFields
+	}
 	var events []*Event
 	if err != nil {
 		result.Error = err.Error()
